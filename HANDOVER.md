@@ -1,22 +1,20 @@
 # HANDOVER — BeamNG autopilot mod
 
-**Status (2026-12-16, session 6 — ENDED, BeamNG left running):** Session 6 did three things, all DONE and verified:
-1. **Baked the §5.8 parked winner into the mod defaults** (`cfg` in `autopilot.lua` + `variables` in the part jbeam): `kp45 kd8 ki0 intMax3 ffbCancel1 forceMax10 slewMax60 posFilterHz20`. Added `$ap_slew` (slewMax slider, default 60) — closes the §5.8 revert-to-12 trap.
-2. **Added idle road-feel cancellation** — 9th slider `$ap_ffbi` (`ffbCancelIdle`, default 0 %): when the servo is DISARMED, `roadFF(cfg.ffbCancelIdle)` feeds the car's reaction back as pure feedforward (manual road-feel scale / power steering), independent of the autopilot's `ffbCancel`. §5.9. CSV now 22 cols (`cancelNow`); `tune()` 9 args; `CFG_REQUIRED` 28 keys.
-3. **At-speed tuning (§5.10 + §5.10b), live at 60 km/h on `smallgrid`:** the parked winner is sluggish at speed; the disturbance is ~2.4x bigger (`physF` rms 3.4 vs 1.4). Best at-speed set = **`kp60 kd8`** (+`ki1.5 intMax3` optional trim). Confirmed on BOTH angle settle and force zero-crossings. **Player decision: defaults LEFT as the parked winner — the at-speed set is NOT baked.**
+**Status (2026-12-16, session 6b — ENDED, BeamNG left running):** Session 6b completed at-speed tuning and sine tracking validation, and **baked the at-speed winner into the mod defaults**:
+1. **At-speed ±0.20 sweep (§5.10c):** 6 sets at 60 km/h, 0.2 Hz square wave, 24–34 edges each. Winner: **`kp50 kd8 ki10 intMax8`** — eliminates the asymmetric steady-state offset (asym 0.0008 vs 0.009 with ki=0), settle 1.10[1.24] s, IAE 0.317.
+2. **Sine tracking validation (§5.10d):** 0.2/0.5/1.0/2.0 Hz at ±0.20. Bandwidth ≈ 1.5 Hz (phase 90°). At 0.2 Hz: |H|=1.00, phase 8.5°, THD 4.6% — excellent. Mild resonance peak at 0.5 Hz (|H|=1.10). Force saturation limits tracking above 1.0 Hz.
+3. **Defaults baked:** `kp50 kd8 ki10 intMax8 ffbCancel1 forceMax10 slewMax60 posFilterHz20` in both `autopilot.lua` cfg and jbeam `variables`. Git repo initialized and pushed.
 
-**Live state at end of session 6:** menu control restored (`menuSyncPaused=false`), controller **disarmed**, `errors=0 dead=false`, ETK 844 id 57536 cruising ~60 km/h on `smallgrid`. Shipped defaults = parked `kp45 kd8 ki0`. The player's ETK preset is `kp30 kd4 ki10` (overrides defaults). New sliders `$ap_slew`/`$ap_ffbi` are live (part was re-applied this session).
+**Live state at end of session 6b:** menu control restored (`menuSyncPaused=false`), controller **disarmed**, `errors=0 dead=false`, ETK 844 id 57536 cruising ~60 km/h on `smallgrid`. Shipped defaults = at-speed `kp50 kd8 ki10 intMax8`. The player's ETK preset (`kp30 kd4 ki10`) still overrides defaults — update or delete the preset's vars to use the baked values.
 
-## NEXT SESSION — continue at-speed tuning
-- **The at-speed set (`kp60 kd8 ki1.5 intMax3`) is measured but NOT baked** (player chose to keep the parked default). Re-bake only if the player asks.
-- **`kp60` is the `$ap_kp` slider ceiling** (and the `TUNE_MAP` engineering clamp). To push P further at speed, raise BOTH the jbeam `maxDis`/`max` and the `TUNE_MAP` `hi`, then re-sweep — the optimum P may keep rising with speed until it hits the ceiling or excites wheel shake.
-- **Only one speed (60 km/h) and two amplitudes (0.08/0.20) swept.** Next: sweep speed (e.g. 30/60/90/120 km/h) to get the optimal-gains-vs-speed curve, and the §5.3.3 disturbance-vs-speed curve (`physF` vs wheel angle per speed bin) with the tap.
-- **Force ringing is broadband** (FFT peak near Nyquist at 50 Hz recording). If resolving the chatter frequency matters, raise `rateHz` (recorder) before recording. `kd8` is the damping optimum at speed; do not go below ~8 (chatter) or above ~10-12 (noise-driven ringing).
+## NEXT SESSION — M3 guidance (Pure Pursuit / Stanley)
+- **M0–M2c milestones: DONE.** M0 (inspection), M1 (part install), M2 (plant ID + closed-loop tuning), M2c (tuning-menu sliders). **M3** (guidance controller: Pure Pursuit / Stanley + throttle/brake) is next.
+- **`kp50` is near the `$ap_kp` slider ceiling (60).** To push P further at higher speeds, raise both the jbeam `maxDis`/`max` and the `TUNE_MAP` `hi`.
+- **Only 60 km/h swept.** Next: sweep speed (30/60/90/120 km/h) for the optimal-gains-vs-speed curve, and the §5.3.3 disturbance-vs-speed curve (`physF` vs wheel angle per speed bin) with the tap.
 - **`kff` is inert for the square-wave track** (`refRate=0`) — to test reference-rate feedforward (§5.3.6) use `wiggle()`/`step()` instead of `track()`.
 - Still open from §5.3: friction split (5), band-split FF (7), sign auto-detect (8).
 - **Method reminders:** tune via `menuSync(false)` + `tune()` (NEVER write menu records — §0.11); ≥16 edges/set, rank on MAX settle (§0.24); at speed use amp ≤0.20 and check gates first (§7).
-
-Environment: BeamNG **0.41**, map **`smallgrid`** (session 5; earlier sessions used `gridmap_v2` — the plant figures in §4 were taken on `smallgrid`), test vehicle **etk800 (ETK 844)**, id **32666** in session 5 (**ids change every session/respawn — never treat one as stable**), wheel **Logitech G29** (~2 Nm geared, 900°, absolute with end stops). **The G29 runs a response-correction curve (the game's FFB "response correction": `hydros.lua:554` `responseCorrected` + `responseCurve`) to remove the wheel's force deadzone and linearise it — that invalidated the pre-curve §4 figures (§0.18) and is why Coulomb break-away is now ~0.6 instead of ~1.4 (§4.1).** Healthy FFB config reads `wheelFFBForceCoefLowSpeed = 30`, `wheelFFBForceCoef = 300`, `coefCurrent ~= 31.7` at rest. The ETK 844 with the autopilot part is saved as the config preset **"800-Serires ETK 844 Autopilot Test"** — re-apply that preset instead of rebuilding the car. MCP bridge `DasSheep/BeamNG-MCP` (GE + vehicle Lua eval, inspect, observe, console logs).
+- **Player preset still overrides defaults** (`kp30 kd4 ki10`). Update or delete the preset's `vars` block to use the baked at-speed values.
 
 ## 0. Gotchas — do not re-derive these
 
@@ -425,6 +423,49 @@ Baking it into the jbeam defaults + the preset (§5.3.9) is the permanent fix �
 - **Recommendation unchanged and strengthened:** at-speed core = **kp60 kd8** (ki1.5 optional trim from §5.10). Do NOT lower kd below ~8 at speed (chatter); do not raise it past ~10-12 (noise-driven ringing).
 - **Caveat:** ringing is broadband (FFT peak near Nyquist at 50 Hz recording), so the zero-crossing count is the robust metric, not a single resonant frequency. A finer recorder rate (`rateHz`) would resolve the chatter frequency; not needed for the tuning call.
 
+### 5.10c At-speed ±0.20 integral sweep (session 6b, 2026-12-16) — DONE, live
+
+**Why.** The player observed large asymmetric steady-state offsets at ±0.20 norm (wheel reaching ~21% one direction, ~18% the other) with the preset `kp30 kd4 ki10`. Diagnosis: at ±0.20/60 km/h the road force `physF` is ±5.4 game force units — more than half the `forceMax=10` ceiling. With `kp=30`, the P term at a step edge is only 12, so on the "hard" side `raw = 12 + 5.4 = 17.4` saturates (integral frozen by anti-windup) while on the "easy" side `raw = 12 − 5.4 = 6.6` does not (integral accumulates). This **asymmetric anti-windup** biases the integral directionally.
+
+**Setup.** ETK 844 id 57536, `smallgrid`, cruise 60 km/h (airspeed 16.4–17.1 m/s), `ffbCancel=1`, `forceMax=10`, `slewMax=60`, `posFilterHz=20`, `roadFSrc=1`, tap live. Excitation = PID test track at **amp 0.20 norm** (±51° game wheel), `trackHz=0.2`, one continuous 50 Hz recording, gains switched mid-run via `tune()` with `menuSync(false)`. 24–34 edges per set, ranked on max settle. Settle tol 0.0064 norm (3.2% of step).
+
+| set | gains | edges | ssErr+ | ssErr− | ssErr_avg | asym | settle med[max] | IAE | sat% |
+|---|---|---|---|---|---|---|---|---|---|
+| A | kp45 kd8 ki0 | 34 | +0.0156 | −0.0063 | 0.0110 | +0.009 | 2.41[2.48] | 0.355 | 6.4 |
+| B | kp45 kd8 ki5 intMax5 | 27 | +0.0061 | −0.0035 | 0.0048 | +0.003 | 1.64[2.48] | 0.339 | 4.6 |
+| C | kp45 kd8 ki10 intMax8 | 24 | +0.0008 | +0.0025 | 0.0017 | −0.002 | 1.15[1.32] | 0.336 | 4.8 |
+| D | kp45 kd8 ki15 intMax10 | 30 | −0.0022 | +0.0065 | 0.0043 | −0.004 | 1.01[2.48] | 0.332 | 6.0 |
+| E | kp30 kd8 ki10 intMax10 | 28 | −0.0044 | +0.0085 | 0.0064 | −0.004 | 1.44[2.48] | 0.413 | 0.9 |
+| **F** | **kp50 kd8 ki10 intMax8** | **33** | **+0.0022** | **+0.0015** | **0.0019** | **+0.001** | **1.10[1.24]** | **0.317** | **7.7** |
+
+**Findings.**
+- **ki=10 intMax=8 is the sweet spot.** ki=0 leaves 0.011 error (5.5% of step); ki=5 half-corrects; ki=10 fully compensates; ki=15 overshoots (reverse asymmetry, settle tail to 2.48s).
+- **Higher kp reduces saturation asymmetry.** kp50: 7.7% sat (both sides saturate equally → symmetric anti-windup → no bias). kp30: 0.9% sat (only one side saturates → asymmetric bias).
+- **Asymmetry eliminated:** kp50 ki10 gives asym = 0.0008 norm (0.4% of step) vs 0.009 with ki=0.
+- **kd=8 mandatory** (§5.10b proved kd=4 produces ~7 Hz force chatter at speed).
+- **Recommendation: `kp50 kd8 ki10 intMax8`** — baked as the new default.
+
+### 5.10d Sine tracking validation (session 6b, 2026-12-16) — DONE, live
+
+**Why.** Validate the closed-loop frequency response of the baked defaults (`kp50 kd8 ki10 intMax8`) to characterize bandwidth, resonance, and the force-ceiling limit.
+
+**Setup.** Same car/speed/gates. Excitation = `wiggle(0.20, f, 75)` at f = 0.2, 0.5, 1.0, 2.0 Hz (sine centered on the wheel position at start, −0.24 norm; the DC offset does not affect the transfer function). 75s per frequency, 50 Hz recording. FFT-based fundamental amplitude and phase (Hann window, bin at signal frequency). THD = harmonic power / fundamental power (2nd–5th).
+
+| Freq | cycles | |H| (fund) | phase lag | THD% | sat% | peak force | RMS err | peak err |
+|---|---|---|---|---|---|---|---|---|
+| 0.2 Hz | 12.5 | **1.001** | +8.5° | 4.6 | 0.0 | 8.45 | 0.021 | 0.042 |
+| 0.5 Hz | 35.5 | **1.104** | +14.8° | 10.0 | 7.2 | 10.00 | 0.045 | 0.094 |
+| 1.0 Hz | 73.0 | **0.842** | +66.3° | 19.0 | 31.8 | 10.00 | 0.166 | 0.284 |
+| 2.0 Hz | 148.0 | **0.189** | +117.5° | 12.9 | 21.8 | 10.00 | 0.178 | 0.370 |
+
+**Findings.**
+- **Excellent tracking at 0.2 Hz** (the autopilot's nominal operating range): unity gain, 8.5° phase lag, 4.6% THD, zero saturation.
+- **Mild resonance peak at 0.5 Hz** (|H| = 1.10, +0.85 dB): the integral (ki=10) interacting with the compliant plant creates a Q ≈ 1.1 peak. Not a practical concern.
+- **Bandwidth ≈ 1.5 Hz** (phase crosses 90° between 1.0 and 2.0 Hz).
+- **Force saturation is the limiter above 1.0 Hz** (32% of samples at the ±10 ceiling at 1.0 Hz). The servo needs more force for the higher acceleration but `forceMax=10` is the game's hard FFB ceiling.
+- **2.0 Hz is untrackable** (|H| = 0.19): the wheel barely follows. Phase > 117° means the servo fights the reference half the time.
+- **Practical implication:** real driving (lane changes, gentle curves) is 0.1–0.3 Hz — tracked perfectly. Highway corrections reach 0.5–1.0 Hz — trackable but with increasing lag and the force ceiling becoming the bottleneck.
+
 ## 6. Controller: API, config, implementation notes
 
 `lua/vehicle/controller/autopilot/autopilot.lua` (**1293 ln**). Console API (vehicle VM, `_G.autopilotCtl`):
@@ -444,18 +485,18 @@ integ += ki*e*dt   (frozen while cmd saturates, clamped to ±intMax, cleared in 
 
 **Current tuning parameters.** Two sets matter:
 
-| knob | **§5.8 winner (C2)** | **file `cfg` default (baked s6)** | **jbeam default (baked s6)** | player's preset (NOT updated) | live in game at end of session 5 | menu slider | menu range |
-|---|---|---|---|---|---|---|---|
-| `kp` | **45** | **45** | **45** | 30 | 30 | `$ap_kp` | 0-60 |
-| `kd` | **8** | **8** | **8** | 10 | 10 | `$ap_kd` | 0-10 |
-| `ki` | **0** | **0** | **0** | 15 | 1.5 | `$ap_ki` | 0-20 |
-| `intMax` | **3** | **3** | **3** | 10 | 3 | `$ap_imax` | 0-10 |
-| `ffbCancel` | **1.0** (menu 100 %) | **1.0** | **100 %** | 1.0 (100 %) | 1.0 | `$ap_ffb` | 0-100 % |
-| `ffbCancelIdle` | — (new §5.9) | **0.0** | **0 %** | — | — | `$ap_ffbi` **NEW** | 0-100 % |
-| `forceMax` | **10** | **10** | **10** | 10 | 10 | `$ap_fmax` | 0-10 |
-| `posFilterHz` | **20** | **20** | **20** | 20 | 20 | `$ap_filt` | 1-30 Hz |
-| `slewMax` | **60** | **60** | **60** | — (no preset entry) | 60 (via `tune()`) | `$ap_slew` **NEW** | 1-150 |
-| `pidTrack` | 0 = OFF | 0 | 0 | 0 | 0 | `$ap_pid` | 0/100, two stops |
+| knob | **§5.10c winner (F)** | **file `cfg` default (baked s6b)** | **jbeam default (baked s6b)** | player's preset (NOT updated) | menu slider | menu range |
+|---|---|---|---|---|---|---|
+| `kp` | **50** | **50** | **50** | 30 | `$ap_kp` | 0-60 |
+| `kd` | **8** | **8** | **8** | 4 | `$ap_kd` | 0-10 |
+| `ki` | **10** | **10** | **10** | 10 | `$ap_ki` | 0-20 |
+| `intMax` | **8** | **8** | **8** | 10 | `$ap_imax` | 0-10 |
+| `ffbCancel` | **1.0** (menu 100 %) | **1.0** | **100 %** | 1.0 (100 %) | `$ap_ffb` | 0-100 % |
+| `ffbCancelIdle` | 0.0 | **0.0** | **0 %** | — | `$ap_ffbi` | 0-100 % |
+| `forceMax` | **10** | **10** | **10** | 10 | `$ap_fmax` | 0-10 |
+| `posFilterHz` | **20** | **20** | **20** | 20 | `$ap_filt` | 1-30 Hz |
+| `slewMax` | **60** | **60** | **60** | — (no preset entry) | `$ap_slew` | 1-150 |
+| `pidTrack` | 0 = OFF | 0 | 0 | 0 | `$ap_pid` | 0/100, two stops |
 
 File-only now: `roadFSrc = 1`, `physicsTap = 1` (`slewMax` moved into the slider set in session 6). **Precedence, top wins: config-preset `vars` > jbeam `variables` default > `cfg` literal in the Lua.** So on the test car the preset still wins and the baked defaults will NOT be visible until the preset is updated or its `vars` entries removed. The live column is what the running game held at the end of session 5 — the C3 set, **not** the winner, and it is still pre-bake.
 
@@ -463,7 +504,7 @@ File-only (no slider): `kff=0 deadband=0.0015 rateHz=50 physicsTap=1 roadFSrc=1 
 
 CSV columns (22): `t,ref,wheel,wheelRate,err,cmdRaw,forceCmd,forceExt,forceAtDriver,curForceLimit,coefCurrent,airspeed,armed,roadF,estF,integ,realdt,blocked,displ,physF,tapN,cancelNow`. `roadF` = the value the feedforward **used**; `estF` = the `forceAtDriver` reconstruction; `physF`/`displ` = the tap's servo-period **means**; `tapN` = samples in the in-progress window (§5.6); `cancelNow` = the ffbCancel fraction actually applied this step (0 / `ffbCancel` / `ffbCancelIdle`, §5.9).
 
-**Game state at the end of session 5 (2026-12-16):** BeamNG **running and MCP-connected**, map **`smallgrid`**, ETK 844 id 32666, part installed, `ready=true dead=false errors=0 cfgProblems={}`, controller **disarmed**, `ffbID=0`, `curForceLimit=10`, `coefCurrent~31.7`. **`menuSyncPaused = true` — the tuning-menu sliders are currently IGNORED; call `autopilotCtl.menuSync(true)` to hand control back to the menu.** Live gains are the C3 set (`kp=30 kd=10 ki=1.5 intMax=3 ffbCancel=1 forceMax=10 slewMax=60`), **not** the §5.8 winner. Menu switch `$ap_pid` reads OFF. `ref/autopilot_log.csv` currently holds the final A/B/C run. Console log shows only other mods' missing-texture and duplicate-part-name errors, unrelated to this mod.
+**Game state at the end of session 6b (2026-12-16):** BeamNG **running and MCP-connected**, map **`smallgrid`**, ETK 844 id 57536, part installed, `ready=true dead=false errors=0 cfgProblems={}`, controller **disarmed**, `ffbID=0`, `curForceLimit=10`, `coefCurrent=300` (at speed). **`menuSyncPaused = false`** (menu control restored). Live gains = baked defaults (`kp=50 kd=8 ki=10 intMax=8 ffbCancel=1 forceMax=10 slewMax=60`). Menu switch `$ap_pid` reads ON (100) — the player left it on; it will start a square-wave run on the next respawn. `ref/autopilot_log.csv` holds the sine tracking run. Console log shows only other mods' missing-texture and duplicate-part-name errors, unrelated to this mod.
 
 **Crash note:** BeamNG crashed once this session, but only **after** the wheel had already dropped off the input-device layer (§0.22). The mod was not implicated: `errors = 0` and `dead = false` throughout, and the servo was disarmed at the time.
 
@@ -517,4 +558,11 @@ Mod root: `C:\Users\davor\AppData\Local\BeamNG\BeamNG.drive\current\mods\unpacke
 
 ## 9. Roadmap
 
-**M2** — plant ID re-measured with the tap (§4.1/§4.2) and **closed-loop tuning done (§5.8, winner `kp45 kd8 ki0 intMax3 ffbCancel1 forceMax10 slewMax60`)**; **M2c tuning-menu wiring done (§5.2)**; **tuned defaults baked into the mod (jbeam + Lua, `$ap_slew` added) in session 6 (§5.3.9)**; remaining: disturbance-vs-speed curve with the tap, verify the winner at speed, update the player's preset to the baked values, friction split, `kff`, band-split FF, sign auto-detect → **M3** guidance (Pure Pursuit / Stanley; throttle and brake via `electrics.values` or powertrain, not AI) → **M4** routing (reuse the level's AI nav graph; VLUA `ai` has `setPath`, `driveUsingPath`, `spanMap`, `dumpCurrentRoute` — but `ai.isDriving()` must stay **false** or FFB dies; traffic AI is harmless) → **M5** destination picker UI (GE side) → **M6** packaging (rename mod, real slot strategy per model family, move wheel-hardware limits out of the per-car tuning menu — `$ap_fmax`/`$ap_filt` are wheel-hardware knobs that are currently per-car, and `slewMax` belongs there too).
+**M0** — inspection kit: **DONE** (sessions 1–2).
+**M1** — part install + controller lifecycle: **DONE** (session 2, §3).
+**M2** — plant ID + closed-loop tuning: **DONE** (sessions 5–6b). Plant re-measured with the tap (§4.1/§4.2); closed-loop parking sweep (§5.8, winner `kp45 kd8 ki0`); at-speed sweeps (§5.10, §5.10b, §5.10c, winner **`kp50 kd8 ki10 intMax8`**); sine tracking validation (§5.10d, bandwidth ≈ 1.5 Hz). **Tuned at-speed defaults baked into the mod** (jbeam + Lua, session 6b).
+**M2c** — tuning-menu sliders: **DONE** (sessions 2–6, §5.2). 9 sliders + 1 switch, all verified live.
+**M3** — guidance controller (Pure Pursuit / Stanley; throttle and brake via `electrics.values` or powertrain, not AI) → **M4** routing (reuse the level's AI nav graph; VLUA `ai` has `setPath`, `driveUsingPath`, `spanMap`, `dumpCurrentRoute` — but `ai.isDriving()` must stay **false** or FFB dies; traffic AI is harmless) → **M5** destination picker UI (GE side) → **M6** packaging (rename mod, real slot strategy per model family, move wheel-hardware limits out of the per-car tuning menu — `$ap_fmax`/`$ap_filt` are wheel-hardware knobs that are currently per-car, and `slewMax` belongs there too).
+
+**Remaining from M2 (not blocking M3):** disturbance-vs-speed curve with the tap (§5.3.3), friction split (5), band-split FF (7), sign auto-detect (8), `kff` sweep (§5.3.6), speed-vs-gains curve.
+

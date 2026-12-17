@@ -1778,6 +1778,10 @@ local function computeVirtualCorner(kC, z, progress)
     -- aim point from the vertex V toward the corner interior along the bisector by the arc
     -- sagitta s = r*(1/sin(phi/2) - 1), where phi is the angle between the reversed approach
     -- ray (-dA) and the exit ray (dE). r = laneFilletScale * min(approach arm, exit arm).
+    -- IMPORTANT: the raw V lies ON the approach-lane line, so aiming at it from far keeps the
+    -- car in its lane. The fillet aim is pulled INTO the corner, so it must only be used once
+    -- the car is inside the arc's tangent-in distance (trim = r/tan(phi/2) before V); farther
+    -- out we keep raw V (straight, in-lane). Otherwise the car turns in too early.
     local bisx, bisy = dEx - dAx, dEy - dAy
     local bL = math.sqrt(bisx*bisx + bisy*bisy)
     if bL < 1e-6 then return Vx, Vy end
@@ -1789,6 +1793,10 @@ local function computeVirtualCorner(kC, z, progress)
     local armA = math.sqrt((a1.x-a0.x)*(a1.x-a0.x) + (a1.y-a0.y)*(a1.y-a0.y))
     local armE = math.sqrt((e1.x-e0.x)*(e1.x-e0.x) + (e1.y-e0.y)*(e1.y-e0.y))
     local r = nav.laneFilletScale * math.min(armA, armE)
+    -- only round once the car is within the tangent-in distance of the corner
+    local cornerDist = nav.cumDist[kC] - progress
+    local trim = r / math.tan(phi * 0.5)
+    if cornerDist > trim then return Vx, Vy end
     local s = r * (1/sinHalf - 1)
     return Vx + s*bisx, Vy + s*bisy
 end
@@ -1961,6 +1969,7 @@ navStep = function(sdt)
             local d = nav.laneDbg
             b[#b+1] = {t=obj:getSimTime(), prog=progress, sp=speed, off=nav.laneScalar,
                        sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead, vc=nav.virtCorner or 0,
+                       rc=nav.routeChanges or 0,
                        ourLanes=d and d.ourLanes or -1, theirLanes=d and d.theirLanes or -1,
                        laneW=d and d.laneW or 0, cs=d and d.correctSign or 0}
             if #b >= 400 then nav.traceOn = false end
@@ -1988,6 +1997,7 @@ function M.setRoute(path)
     nav.route = route
     nav.cumDist, nav.routeLen = buildCumDist(route)
     nav.idx = 1
+    nav.routeChanges = (nav.routeChanges or 0) + 1   -- diagnostic: in-game re-route count
     -- Acquire the true nearest point immediately (the car is not necessarily at the
     -- route start -- e.g. a respawn moved it elsewhere on the map).
     local pos = obj:getPosition()
@@ -2076,6 +2086,7 @@ function M.navStatus()
         laneSide = nav.laneSide,
         turnSign = nav.turnSign,
         virtCorner = nav.virtCorner,
+        routeChanges = nav.routeChanges,
     }
 end
 
@@ -2117,8 +2128,8 @@ function M.navTrace(on)
     local out = {}
     for i = 1, #b do
         local s = b[i]
-        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f vc%d ourL%d theirL%d laneW%.1f cs%+d',
-            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0, s.vc or 0,
+        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f vc%d rc%d ourL%d theirL%d laneW%.1f cs%+d',
+            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0, s.vc or 0, s.rc or 0,
             s.ourLanes or -1, s.theirLanes or -1, s.laneW or 0, s.cs or 0)
     end
     return table.concat(out, '\n')

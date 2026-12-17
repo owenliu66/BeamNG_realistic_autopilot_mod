@@ -43,18 +43,19 @@ local M = {}
 -- ---------------------------------------------------------------------------
 --  configuration (jbeam-overridable: put these in the controller section row)
 -- ---------------------------------------------------------------------------
--- DEFAULTS BAKED IN 2026-12-16 from the closed-loop sweep (HANDOVER.md section 5.8):
---   kp 45, kd 8, ki 0, intMax 3, ffbCancel 1, forceMax 10, slewMax 60, posFilterHz 20
--- Measured on BeamNG 0.41 / ETK 844 / Logitech G29 / map smallgrid, PARKED, 16-18
--- square-wave edges per gain set: settle 0.52 s [max 0.80], ssErr 0.0048 norm (1.2 deg),
--- IAE 0.181, 1.6% of samples saturated. PROVENANCE MATTERS: this is a PARKING tuning.
--- It is not yet verified at speed (section 5.3.4) -- ffbCancel is where speed bites, and a
--- small ki may earn its keep once the car is actually driving and self-centring.
+-- DEFAULTS BAKED IN 2026-12-16 (session 6b) from the at-speed ±0.20 sweep (HANDOVER.md §5.10c):
+--   kp 50, kd 8, ki 10, intMax 8, ffbCancel 1, forceMax 10, slewMax 60, posFilterHz 20
+-- Measured on BeamNG 0.41 / ETK 844 / Logitech G29 / map smallgrid, 60 km/h, ±0.20 norm
+-- square wave at 0.2 Hz, 24-34 edges per set: settle 1.10[1.24] s, ssErr 0.0019 norm,
+-- asymmetry 0.0008 (eliminated), IAE 0.317, 7.7% saturation at step edges.
+-- Supersedes the §5.8 parked winner (kp45 kd8 ki0 intMax3) which was sluggish at speed
+-- (settle 2.41s, ssErr 0.011, 4.6% asymmetry). The at-speed set is the correct default
+-- because the autopilot's primary use case is driving, not parking.
 -- These are the FILE defaults. The tuning-menu sliders (the part jbeam's `variables`
 -- section) and any vehicle config preset override them per vehicle, so keep all three in
 -- step -- a preset carrying old values silently wins over everything here.
 local cfg = {
-    kp       = 45.0,   -- FFB units per normalized lock unit of error
+    kp       = 50.0,   -- FFB units per normalized lock unit of error
     kd       = 8.00,   -- FFB units per normalized lock unit / s
     kff      = 0.0,    -- feed-forward on reference rate (never swept, section 5.3.6)
     -- Integral term. Needed because the load is not symmetric: caster / positive trail
@@ -66,8 +67,8 @@ local cfg = {
     -- steady-state error and settle tail (winner max settle 0.80 s vs 2.12 s with ki=1.5).
     -- A Coulomb/stiction plant plus an integrator is a limit-cycle pair. If driving later
     -- needs a trim term, the best integral setting tried was ki = 1.5 with intMax = 3.
-    ki       = 0.0,    -- game force per (normalized lock unit * second). 0 = integral off
-    intMax   = 3.0,    -- hard clamp on the integral term, game force units (anti-windup)
+    ki       = 10.0,   -- game force per (normalized lock unit * second)
+    intMax   = 8.0,    -- hard clamp on the integral term, game force units (anti-windup)
     -- The car's own steering reaction (caster self-centring, tyre scrub, column
     -- friction) is reconstructed from the FFB force the game already computes and can be
     -- cancelled by the servo. 0 = full road feel, 1 = transparent wheel (the DEFAULT now).

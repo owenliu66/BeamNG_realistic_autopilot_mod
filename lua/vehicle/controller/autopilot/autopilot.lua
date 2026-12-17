@@ -1385,6 +1385,16 @@ nav = {
     speed      = 0,       -- current speed (m/s)
     crossTrack = 0,       -- perpendicular distance to the route (m)
     reacquireDist = 40.0, -- if crossTrack exceeds this, full-scan to re-acquire
+    -- Lane keeping: offset the look-ahead target sideways off the centreline into a
+    -- lane, using the game's own nav graph (mapmgr.mapData) the way the AI's driveInLane
+    -- does. See computeLaneScalar below for the full model.
+    laneFollow     = 1,      -- 1 = offset into a lane, 0 = follow the centreline (old behaviour)
+    laneSide       = 0,      -- correct side: 0 = auto from rightHandDrive, +1 = right, -1 = left
+    laneTurnAhead  = 25.0,   -- m ahead used to read the upcoming turn for lane selection
+    laneTurnMinRad = 0.20,   -- heading change (rad) that counts as a turn (~11 deg)
+    laneOffsetMax  = 4.0,    -- clamp on the lateral offset (m), guards bad radius data
+    laneAcc        = 0,      -- scalar recompute timer
+    laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
 }
 
 local function normalizeAngle(a)
@@ -1470,14 +1480,15 @@ local function nearestOnRoute(px, py, pz, fullScan)
 end
 
 -- Find the look-ahead point: advance `la` meters along the route from `startDist`.
--- Returns (x, y) of the look-ahead point.
+-- Returns (x, y, segIndex) of the look-ahead point (segIndex = the route segment it
+-- lies on, used for the local tangent / lane normal).
 local function lookAheadPoint(startDist, la)
     local route = nav.route
     local targetDist = startDist + la
     if targetDist >= nav.routeLen then
         -- Past the end: aim at the last point
         local last = route[#route]
-        return last.x, last.y
+        return last.x, last.y, #route - 1
     end
 
     -- Find the segment containing targetDist
@@ -1487,13 +1498,104 @@ local function lookAheadPoint(startDist, la)
             local t = (segLen > 0) and (targetDist - nav.cumDist[i]) / segLen or 0
             local ax, ay = route[i].x, route[i].y
             local bx, by = route[i+1].x, route[i+1].y
-            return ax + t * (bx - ax), ay + t * (by - ay)
+            return ax + t * (bx - ax), ay + t * (by - ay), i
         end
     end
 
     -- Fallback: last point
     local last = route[#route]
-    return last.x, last.y
+    return last.x, last.y, #route - 1
+end
+
+-- ---------------------------------------------------------------------------
+--  LANE KEEPING (lateral offset into the correct lane)
+--
+--  routePlanner.path is the road CENTERLINE, so following it drives mid-road. We
+--  offset the look-ahead target sideways into a lane using the game's own nav graph
+--  (mapmgr.mapData), mirroring the AI's driveInLane model (ai.lua getEdgeLaneConfig):
+--    * each edge has a `lanes` string ("++--"): '+' = a lane flowing in our travel
+--      direction (the CORRECT side), '-' = oncoming. Oriented to travel by flipping
+--      when we go against the edge's inNode.
+--    * lane width = (inRadius+outRadius)/#lanes ; road half-width = (inR+outR)/2.
+--    * correct side (left/right of travel) = mapmgr.rules.rightHandDrive (nav.laneSide
+--      overrides).
+--    * lane SELECTION: hug the correct-side curb (outermost lane) when going straight
+--      or turning toward the correct side (e.g. a right turn on a right-side road); pull
+--      to the inner lane (nearest the centreline) when turning across. So on a multi-lane
+--      road it takes the right-most lane for a right turn and the inner lane for a left
+--      turn. Recomputed ~1 Hz (findBestRoad + route curvature ahead).
+-- ---------------------------------------------------------------------------
+local function flipLanes(s)
+    local o = {}
+    for i = #s, 1, -1 do
+        local c = s:sub(i, i)
+        o[#o+1] = (c == '+') and '-' or (c == '-' and '+' or c)
+    end
+    return table.concat(o)
+end
+
+-- Normalized 2D tangent of the route at arc-length `dist`.
+local function tangentAt(dist)
+    local route = nav.route
+    if not route or #route < 2 then return nil end
+    if dist >= nav.routeLen then dist = nav.routeLen - 1e-3 end
+    if dist < 0 then dist = 0 end
+    for i = 1, #route - 1 do
+        if nav.cumDist[i+1] >= dist then
+            local ax, ay = route[i].x, route[i].y
+            local bx, by = route[i+1].x, route[i+1].y
+            local dx, dy = bx - ax, by - ay
+            local L = math.sqrt(dx * dx + dy * dy)
+            if L > 0 then return { x = dx / L, y = dy / L } end
+            return nil
+        end
+    end
+    return nil
+end
+
+-- Signed lateral offset (m) to apply toward the geometric-RIGHT normal.
+-- Returns nil when the graph is unavailable (caller then keeps the centreline).
+local function computeLaneScalar(pos, dirVec, progress)
+    local md = mapmgr and mapmgr.mapData
+    if not md or not md.graph then return nil end
+    local ok, n1, n2 = pcall(mapmgr.findBestRoad, pos, dirVec)
+    if not ok or not n1 or not n2 then return nil end
+    local edge = md.graph[n1] and md.graph[n1][n2]
+    if not edge then return nil end
+    local r1 = md.radius[n1] or edge.inRadius  or 4.0
+    local r2 = md.radius[n2] or edge.outRadius or 4.0
+    local halfWidth = (r1 + r2) * 0.5
+    -- orient the lanes string to our travel direction (n1 -> n2)
+    local lanes, laneCount
+    if edge.lanes and #edge.lanes > 0 then
+        lanes = edge.lanes
+        if edge.inNode and edge.inNode ~= n1 then lanes = flipLanes(lanes) end
+        laneCount = #lanes
+    else
+        laneCount = edge.oneWay and 1 or 2
+    end
+    if laneCount < 1 then laneCount = 1 end
+    local laneW = (r1 + r2) / laneCount
+    -- correct side: rightHandDrive means the driver sits on the RIGHT of the car, so
+    -- traffic keeps to the LEFT of the road; rightHandDrive=false => drive on the RIGHT.
+    -- (Matches ai.getEdgeLaneConfig: for rightHandDrive=false it builds lanes "-+", i.e.
+    -- the travel-direction '+' lanes on the right.) nav.laneSide overrides (0=auto).
+    local rhs = mapmgr.rules and mapmgr.rules.rightHandDrive
+    local correctSign = (nav.laneSide and nav.laneSide ~= 0) and nav.laneSide or (rhs and -1 or 1)
+    -- upcoming turn direction along the route (clockwise / right = +)
+    local tNow   = tangentAt(progress)
+    local tAhead = tangentAt(math.min(progress + nav.laneTurnAhead, nav.routeLen))
+    local turnSign = 0
+    if tNow and tAhead then
+        local d = normalizeAngle(math.atan2(tAhead.x, tAhead.y) - math.atan2(tNow.x, tNow.y))
+        if d >  nav.laneTurnMinRad then turnSign =  1
+        elseif d < -nav.laneTurnMinRad then turnSign = -1 end
+    end
+    -- hug the correct-side curb unless turning across to the other side
+    local pickOuter = (turnSign == 0) or (turnSign == correctSign)
+    local mag = pickOuter and (halfWidth - laneW * 0.5) or (laneW * 0.5)
+    mag = clamp(mag, 0, nav.laneOffsetMax)
+    return correctSign * mag
 end
 
 -- Disengage navigation and release the servo (arrival or lost route).
@@ -1551,11 +1653,39 @@ navStep = function(sdt)
         return false
     end
 
-    -- Look-ahead target point
+    -- Look-ahead target point (on the centreline) + its segment index for the tangent
+    local laX, laY, laSeg
     if progress >= nav.routeLen - la then
-        nav.targetX, nav.targetY = last.x, last.y   -- near the end: aim at the end
+        laX, laY, laSeg = last.x, last.y, #nav.route - 1   -- near the end: aim at the end
     else
-        nav.targetX, nav.targetY = lookAheadPoint(progress, la)
+        laX, laY, laSeg = lookAheadPoint(progress, la)
+    end
+
+    -- Lane keeping: offset the look-ahead target sideways into the correct lane.
+    if nav.laneFollow > 0 then
+        nav.laneAcc = (nav.laneAcc or 0) + sdt
+        if nav.laneAcc >= 1.0 then
+            nav.laneAcc = 0
+            nav.laneScalar = computeLaneScalar(pos, obj:getDirectionVector(), progress)
+        end
+        local sc = nav.laneScalar
+        if sc and sc ~= 0 and laSeg and laSeg >= 1 and laSeg < #nav.route then
+            local ax, ay = nav.route[laSeg].x, nav.route[laSeg].y
+            local bx, by = nav.route[laSeg+1].x, nav.route[laSeg+1].y
+            local dx, dy = bx - ax, by - ay
+            local L = math.sqrt(dx * dx + dy * dy)
+            if L > 0 then
+                -- geometric-RIGHT unit normal = (Ty, -Tx); the scalar already carries the side
+                nav.targetX = laX + sc * (dy / L)
+                nav.targetY = laY + sc * (-dx / L)
+            else
+                nav.targetX, nav.targetY = laX, laY
+            end
+        else
+            nav.targetX, nav.targetY = laX, laY
+        end
+    else
+        nav.targetX, nav.targetY = laX, laY
     end
 
     -- Heading to target (atan2(east, north) = clockwise from +Y)
@@ -1627,6 +1757,12 @@ function M.navigate(on)
         S.gen = nil  -- stop any test track
         nav.disarmReason = nil
         nav.refFiltered = S.wheel   -- bumpless: reference starts at the current wheel
+        -- Ensure the nav graph (lanes + radii) is loaded so lane keeping can run.
+        -- mapmgr.mapData is nil for a player car until requested; this is async and may
+        -- take a frame, so the first steps simply follow the centreline until it arrives.
+        if nav.laneFollow > 0 and mapmgr and mapmgr.requestMap then
+            pcall(mapmgr.requestMap)
+        end
         return string.format('navigation engaged (nearest at %.0f m, crossTrack %.1f m)',
             nav.progress or 0, nav.crossTrack or 0)
     else
@@ -1683,18 +1819,23 @@ function M.navStatus()
         targetY = nav.targetY,
         distToTarget = nav.distToTarget,
         ref = S.ref,
+        laneFollow = nav.laneFollow,
+        laneOffset = nav.laneScalar,
+        laneSide = nav.laneSide,
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
     if maxRef then nav.maxRef = maxRef end
     if refFilterHz then nav.refFilterHz = refFilterHz end
     if arriveRadius then nav.arriveRadius = arriveRadius end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius)
+    if laneFollow ~= nil then nav.laneFollow = laneFollow end
+    if laneSide ~= nil then nav.laneSide = laneSide end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide)
 end
 
 return M

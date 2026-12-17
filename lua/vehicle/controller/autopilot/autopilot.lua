@@ -1403,6 +1403,8 @@ nav = {
                              -- long gentle road curve (which the centreline already follows) does
                              -- NOT latch a turn sign; only a concentrated intersection corner does.
     laneOffsetMax  = 4.0,    -- clamp on the lateral offset (m), guards bad radius data
+    laneAtLookAhead = 1,     -- 1 = look up the lane model at the look-ahead point (correct
+                             -- through turns); 0 = at the car position (old, wrong-lane bug).
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
@@ -1659,6 +1661,9 @@ local function computeLaneScalar(pos, dirVec, progress)
         offset = correctSign * (laneW * 0.5)
     end
     offset = clamp(offset, -nav.laneOffsetMax, nav.laneOffsetMax)
+    -- debug: capture the matched lane model (read by navTrace)
+    nav.laneDbg = { n1=n1, n2=n2, lanes=lanes, ourLanes=ourLanes, theirLanes=theirLanes,
+                    laneW=laneW, halfWidth=halfWidth, correctSign=correctSign, turnSign=turnSign }
     return offset
 end
 
@@ -1730,7 +1735,27 @@ navStep = function(sdt)
         nav.laneAcc = (nav.laneAcc or 0) + sdt
         if nav.laneAcc >= 1.0 then
             nav.laneAcc = 0
-            nav.laneScalar = computeLaneScalar(pos, obj:getDirectionVector(), progress)
+            -- Look up the road at the LOOK-AHEAD point (with the route-forward direction),
+            -- NOT under the car. The offset scalar is applied across the route segment at
+            -- the look-ahead (its normal), so the lane MODEL (which road, lanes, side) must
+            -- match that same road. If we instead used the car's position mid-turn, the
+            -- scalar would come from the road we are LEAVING (e.g. "left side of the one-way
+            -- approach to set up a left turn") while the normal comes from the road we are
+            -- ENTERING -- the product points into the oncoming lane of the new road (the
+            -- wrong-lane-into-the-turn bug). laneAtLookAhead=0 reverts to the car position.
+            local qPos, qDir
+            if nav.laneAtLookAhead > 0 and laSeg and laSeg >= 1 and laSeg < #nav.route then
+                local ax, ay = nav.route[laSeg].x, nav.route[laSeg].y
+                local bx, by = nav.route[laSeg+1].x, nav.route[laSeg+1].y
+                local L = math.sqrt((bx-ax)*(bx-ax) + (by-ay)*(by-ay))
+                qPos = { x = laX, y = laY, z = pos.z }
+                if L > 0 then qDir = { x = (bx-ax)/L, y = (by-ay)/L, z = 0 }
+                else qDir = obj:getDirectionVector() end
+            else
+                qPos = pos
+                qDir = obj:getDirectionVector()
+            end
+            nav.laneScalar = computeLaneScalar(qPos, qDir, progress)
         end
         local sc = nav.laneScalar
         if sc and sc ~= 0 and laSeg and laSeg >= 1 and laSeg < #nav.route then
@@ -1786,8 +1811,11 @@ navStep = function(sdt)
         if nav.traceAcc >= 0.4 then
             nav.traceAcc = 0
             local b = nav.traceBuf
+            local d = nav.laneDbg
             b[#b+1] = {t=obj:getSimTime(), prog=progress, sp=speed, off=nav.laneScalar,
-                       sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead}
+                       sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead,
+                       ourLanes=d and d.ourLanes or -1, theirLanes=d and d.theirLanes or -1,
+                       laneW=d and d.laneW or 0, cs=d and d.correctSign or 0}
             if #b >= 400 then nav.traceOn = false end
         end
     end
@@ -1903,7 +1931,7 @@ function M.navStatus()
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -1917,8 +1945,9 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneTurnMinRad then nav.laneTurnMinRad = laneTurnMinRad end
     if laneTurnSharp then nav.laneTurnSharp = laneTurnSharp end
     if laneScanAhead ~= nil then nav.laneScanAhead = laneScanAhead end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp)
+    if laneAtLookAhead ~= nil then nav.laneAtLookAhead = laneAtLookAhead end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state
@@ -1939,8 +1968,9 @@ function M.navTrace(on)
     local out = {}
     for i = 1, #b do
         local s = b[i]
-        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f',
-            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0)
+        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f ourL%d theirL%d laneW%.1f cs%+d',
+            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0,
+            s.ourLanes or -1, s.theirLanes or -1, s.laneW or 0, s.cs or 0)
     end
     return table.concat(out, '\n')
 end

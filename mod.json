@@ -1,0 +1,9 @@
+{
+  "formatVersion": 1,
+  "info": {
+    "name": "Autopilot (dev)",
+    "authors": "you",
+    "description": "Development build of the autopilot steering unit. Path A: the car is steered by applying torque to the physical steering wheel through the game's force-feedback path, so a force-feedback wheel really turns and the driver can override it. Installs via the 'Autopilot Steering Unit' part in the license-plate design slot.",
+    "version": "0.3"
+  }
+}

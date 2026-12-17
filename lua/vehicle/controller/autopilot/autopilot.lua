@@ -1391,11 +1391,18 @@ nav = {
     laneFollow     = 1,      -- 1 = offset into a lane, 0 = follow the centreline (old behaviour)
     laneSide       = 0,      -- correct side: 0 = auto from rightHandDrive, +1 = right, -1 = left
     laneTurnAhead  = 30.0,   -- min m ahead used to read the upcoming turn for lane selection
-    laneTurnTime   = 3.0,    -- s: window also grows with speed (ahead >= speed*laneTurnTime)
-    laneTurnMinRad = 0.20,   -- heading change (rad) that counts as a turn (~11 deg)
+    laneTurnTime   = 6.0,    -- s: window also grows with speed (ahead >= speed*laneTurnTime).
+                             -- Larger = the turn-side lane is selected earlier, giving room to
+                             -- merge before the corner (at 70 km/h, 6 s ~= 116 m of lead).
+    laneTurnMinRad = 0.35,   -- heading change (rad) over laneArc that counts as a turn (~20 deg)
+    laneTurnSharp  = 0.30,   -- a SINGLE vertex turning >= this (rad, ~17 deg) is a corner outright
+    laneArc        = 35.0,   -- m: heading change is accumulated only over this short arc, so a
+                             -- long gentle road curve (which the centreline already follows) does
+                             -- NOT latch a turn sign; only a concentrated intersection corner does.
     laneOffsetMax  = 4.0,    -- clamp on the lateral offset (m), guards bad radius data
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
+    turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
 }
 
 local function normalizeAngle(a)
@@ -1535,10 +1542,22 @@ local function flipLanes(s)
     return table.concat(o)
 end
 
--- First significant corner along the route within `ahead` metres of `progress`.
--- Returns +1 (right / clockwise) or -1 (left) or 0 (straight). Scanning forward to the
--- FIRST corner (rather than comparing the window's two endpoint tangents) avoids the
--- cancellation that happens when a whole turn sits inside a long window.
+-- The next INTERSECTION corner along the route within `ahead` metres of `progress`.
+-- Returns +1 (right / clockwise), -1 (left), or 0 (no corner in the window).
+--
+-- A route mixes two very different bends:
+--   * a long GENTLE road curve (many small per-vertex turns, e.g. +3..+7 deg each) that
+--     the centreline ALREADY follows -- no lane change is needed for it; and
+--   * a concentrated INTERSECTION corner (a few large per-vertex turns, e.g. -35/-45 deg)
+--     where we must already be in the correct lane BEFORE arriving.
+-- The old detector accumulated signed heading from the first vertex and returned the
+-- first crossing of a small threshold, so a gentle pre-curve latched the WRONG sign and
+-- masked the real corner until it was nearly on top of us (the open bug). We now detect a
+-- corner by SHARPNESS: a single vertex turning >= laneTurnSharp, OR the heading change
+-- accumulated over a SHORT arc (laneArc) exceeding laneTurnMinRad. A gentle curve spreads
+-- its turn over hundreds of metres, so its change within any laneArc window stays below
+-- the threshold and is correctly ignored; an intersection corner concentrates its turn and
+-- fires as soon as it enters the (speed-aware) window.
 local function upcomingTurn(progress, ahead)
     local route = nav.route
     if not route or #route < 3 then return 0 end
@@ -1546,16 +1565,24 @@ local function upcomingTurn(progress, ahead)
     for k = 1, #route - 1 do
         if nav.cumDist[k+1] >= progress then startIdx = k break end
     end
-    local cum = 0
+    -- sliding window of per-vertex heading changes spanning at most laneArc metres
+    local win, winSum, wn = {}, 0.0, 0
     for k = startIdx + 1, #route do
         if nav.cumDist[k] - progress > ahead then break end
         if k < #route then
             local a, b, c = route[k-1], route[k], route[k+1]
             local h1 = math.atan2(b.x - a.x, b.y - a.y)
             local h2 = math.atan2(c.x - b.x, c.y - b.y)
-            cum = cum + normalizeAngle(h2 - h1)
-            if math.abs(cum) >= nav.laneTurnMinRad then
-                return (cum > 0) and 1 or -1
+            local d = normalizeAngle(h2 - h1)
+            win[wn+1] = d; wn = wn + 1; winSum = winSum + d
+            -- oldest vertex still in the window is (k - wn + 1); drop it while the arc is too long
+            while wn > 0 and nav.cumDist[k] - nav.cumDist[k - wn + 1] > nav.laneArc do
+                winSum = winSum - win[1]
+                for j = 1, wn - 1 do win[j] = win[j+1] end
+                win[wn] = nil; wn = wn - 1
+            end
+            if math.abs(d) >= nav.laneTurnSharp or math.abs(winSum) >= nav.laneTurnMinRad then
+                return (winSum > 0) and 1 or -1
             end
         end
     end
@@ -1598,6 +1625,7 @@ local function computeLaneScalar(pos, dirVec, progress)
     -- upcoming turn (first corner within a speed-aware window)
     local ahead = math.max(nav.laneTurnAhead, nav.speed * nav.laneTurnTime)
     local turnSign = upcomingTurn(progress, ahead)
+    nav.turnSign = turnSign
     -- lane choice:
     --   one-way (no oncoming lanes on this edge): all lanes are legal, so take the lane on
     --     the TURN side -- this is what selects the LEFT lane for a left turn.
@@ -1841,10 +1869,11 @@ function M.navStatus()
         laneFollow = nav.laneFollow,
         laneOffset = nav.laneScalar,
         laneSide = nav.laneSide,
+        turnSign = nav.turnSign,
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -1853,8 +1882,12 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if arriveRadius then nav.arriveRadius = arriveRadius end
     if laneFollow ~= nil then nav.laneFollow = laneFollow end
     if laneSide ~= nil then nav.laneSide = laneSide end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide)
+    if laneTurnTime then nav.laneTurnTime = laneTurnTime end
+    if laneArc then nav.laneArc = laneArc end
+    if laneTurnMinRad then nav.laneTurnMinRad = laneTurnMinRad end
+    if laneTurnSharp then nav.laneTurnSharp = laneTurnSharp end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d turnTime=%.1fs arc=%.0fm minRad=%.2f sharp=%.2f',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneTurnTime, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp)
 end
 
 return M

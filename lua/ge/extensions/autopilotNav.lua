@@ -47,11 +47,16 @@ end
 
 local function routeHash(path)
     if not path or #path == 0 then return nil end
-    local first, last = path[1], path[#path]
-    local fx, fy, fz, lx, ly, lz
-    if first.pos then fx, fy, fz = first.pos.x, first.pos.y, first.pos.z else fx, fy, fz = first.x, first.y, first.z end
+    -- Hash on the DESTINATION (last point) only. The game's routePlanner re-roots the path at
+    -- the car every second (the first point and #path drift as the car advances), so hashing
+    -- those caused a re-push ~1 Hz, which reset the vehicle's progress/idx into a new frame and
+    -- destabilized corner detection. The destination is what actually changes when the user sets
+    -- a new target; a re-rooted path to the SAME destination is treated as unchanged and we keep
+    -- following the stable full route we already pushed.
+    local last = path[#path]
+    local lx, ly, lz
     if last.pos  then lx, ly, lz = last.pos.x, last.pos.y, last.pos.z  else lx, ly, lz = last.x, last.y, last.z  end
-    return string.format('%d:%.1f,%.1f,%.1f:%.1f,%.1f,%.1f', #path, fx, fy, fz or 0, lx, ly, lz or 0)
+    return string.format('%.1f,%.1f,%.1f', lx, ly, lz or 0)
 end
 
 -- Run a Lua chunk in the player vehicle's VM.

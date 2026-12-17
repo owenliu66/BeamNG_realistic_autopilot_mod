@@ -1412,6 +1412,11 @@ nav = {
                              -- approach-lane line and exit-lane line cross) instead of a point
                              -- `la` along the polyline. Pure-pursuit otherwise chords the corner
                              -- and clips the inside (oncoming) lane. 0 = plain look-ahead.
+    laneVCLeftOnly = 1,      -- 1 = apply the virtual corner ONLY to LEFT turns. The L-path exists
+                             -- to stop cutting the INSIDE lane, which is oncoming only for left
+                             -- turns (we drive on the right). For RIGHT turns the inside is the
+                             -- curb/our side (benign to cut) and the L-path turns in too late /
+                             -- too wide, so right turns use the normal lane look-ahead. 0 = both.
     laneFillet = 0,          -- 1 = round the virtual corner with an arc (fillet) so the L is
                              -- trackable / less violent; 0 = sharp L (aim exactly at the vertex).
                              -- Default 0: raw L is clean for chained corners (verified). The
@@ -1765,6 +1770,13 @@ local function computeVirtualCorner(kC, z, progress)
     dEx, dEy = dEx/L2, dEy/L2
     local den = dAx*dEy - dAy*dEx
     if math.abs(den) < 0.05 then return nil end   -- near-straight: not a real corner
+    -- Left-only gate: the L-path prevents cutting the INSIDE lane, which is oncoming only for
+    -- LEFT turns (drive on the right). For RIGHT turns the inside is our curb side (benign) and
+    -- the L turns in too late/wide, so skip it (caller falls back to the normal lane look-ahead).
+    if nav.laneVCLeftOnly > 0 then
+        local dt = normalizeAngle(math.atan2(dEx, dEy) - math.atan2(dAx, dAy))
+        if dt > 0 then return nil end   -- right turn (clockwise) -> no virtual corner
+    end
     -- lane scalar on each side (nil -> centreline 0)
     local as = computeLaneScalar(vec3(a1.x, a1.y, z), vec3(dAx, dAy, 0), progress) or 0
     local es = computeLaneScalar(vec3(e1.x, e1.y, z), vec3(dEx, dEy, 0), progress) or 0
@@ -2093,7 +2105,7 @@ function M.navStatus()
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner, laneFillet, laneFilletScale)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner, laneFillet, laneFilletScale, laneVCLeftOnly)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -2111,8 +2123,9 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneVirtualCorner ~= nil then nav.laneVirtualCorner = laneVirtualCorner end
     if laneFillet ~= nil then nav.laneFillet = laneFillet end
     if laneFilletScale ~= nil then nav.laneFilletScale = laneFilletScale end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale)
+    if laneVCLeftOnly ~= nil then nav.laneVCLeftOnly = laneVCLeftOnly end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state

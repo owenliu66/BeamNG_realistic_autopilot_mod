@@ -954,7 +954,19 @@ local function updateImpl(dt)
     S.navAcc = (S.navAcc or 0) + dt
     if S.navAcc >= 1.0 then
         S.navAcc = 0
-        pcall(function() obj:queueGameEngineLua('autopilotNav.requestRoute()') end)
+        -- The GE extension is NOT guaranteed to be loaded (it is not always
+        -- auto-discovered at world init, and a mid-session load is not added to the
+        -- update dispatch list -- HANDOVER 0.28). The pcall on THIS side only guards
+        -- the queueGameEngineLua call itself; it cannot guard the error raised LATER
+        -- when the queued string runs in the GE VM. So the guard must live INSIDE the
+        -- queued chunk: self-heal by loading the extension if it is missing, then call
+        -- it only if it exists. Without this, a missing autopilotNav threw a FATAL LUA
+        -- ERROR once per second ("attempt to index global 'autopilotNav' (a nil value)").
+        pcall(function()
+            obj:queueGameEngineLua(
+                'if not autopilotNav then pcall(function() extensions.load("autopilotNav") end) end; '
+                .. 'if autopilotNav and autopilotNav.requestRoute then autopilotNav.requestRoute() end')
+        end)
     end
 
     -- filter the POSITION first, then differentiate it. Differentiating the raw
@@ -1607,6 +1619,29 @@ function M.navigate(on)
     else
         nav.active = false
         return 'navigation disengaged'
+    end
+end
+
+-- One-press engage/disengage for the keybind (M6). The vehicle VM is authoritative
+-- on nav.active, so the decision lives here (the GE just forwards the keypress and
+-- keeps the route mirror fresh). Three cases, per spec:
+--   currently autodriving      -> stop navigation AND disarm the servo (release torque).
+--   not driving, route present -> engage navigation (arm the servo, drive to destination).
+--   not driving, no route      -> do nothing.
+-- NOTE: navigate(false) alone is NOT enough to stop -- it clears nav.active but leaves
+-- S.armed true, so the PID would keep holding the last reference. We must clear S.armed
+-- and release() (see servoStep: `if not S.armed then ... release()`).
+function M.toggleDrive()
+    if nav.active then
+        nav.active = false
+        nav.disarmReason = 'keybind stop'
+        S.armed, S.gen, S.refRate = false, nil, 0
+        release()
+        return 'autodrive stopped (servo disarmed)'
+    elseif nav.route and nav.routeLen >= 1 then
+        return M.navigate(true)
+    else
+        return 'no navigation route - doing nothing'
     end
 end
 

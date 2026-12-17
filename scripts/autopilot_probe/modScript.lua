@@ -15,6 +15,21 @@
 
 local M = {}
 
+-- Global entry point for the input action (Options > Controls: "Autopilot: Toggle
+-- Autodrive", default key U; see lua/ge/extensions/core/input/actions/autopilot.json
+-- and settings/inputmaps/keyboard_autopilot.json). The modScript reliably runs at
+-- startup, so this global exists before any key press. It self-heals the GE extension
+-- if it was not auto-loaded at world init (HANDOVER 0.28), then toggles autodrive.
+-- The engage/stop/no-route decision itself lives in the vehicle VM (autopilotCtl.toggleDrive).
+_G.autopilotToggle = function()
+  if not _G.autopilotNav then pcall(function() extensions.load('autopilotNav') end) end
+  if _G.autopilotNav and _G.autopilotNav.toggleDrive then
+    return _G.autopilotNav.toggleDrive()
+  end
+  return 'autopilot: navigation extension unavailable'
+end
+
+
 -- Called from the vehicle VM if we ever want push-based telemetry.
 _G.autopilotVeReport = function(payload)
     _G.autopilotMirror = payload
@@ -154,6 +169,7 @@ end
 function M.shutdown()
     _G.autopilotVeReport = nil
     _G.autopilotMirror = nil
+    _G.autopilotToggle = nil
 end
 
 return M

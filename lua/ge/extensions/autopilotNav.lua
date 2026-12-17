@@ -85,6 +85,24 @@ function M.pushAndEngage()
     return r .. ' (' .. #path .. ' points, ' .. string.format('%.0f', dist or 0) .. ' m)'
 end
 
+-- Keybind entry point (M6): one press toggles autodrive. The vehicle VM owns nav.active,
+-- so the engage/stop/no-route decision lives there; here we only keep the route mirror
+-- fresh from the game's authoritative routePlanner and forward the press.
+--   game route present -> push it (fresh) then toggle (engage, or stop if already driving)
+--   no game route      -> clear the mirror then toggle (vehicle sees no route -> does nothing)
+-- setRoute and toggleDrive are queued in one command so they run in order in the vehicle VM.
+function M.toggleDrive()
+    local path, dist = currentPath()
+    if path and #path >= 2 then
+        local ser = serializeRoute(path)
+        if not ser then return 'route serialization failed' end
+        return ve('autopilotCtl.setRoute(' .. ser .. '); autopilotCtl.toggleDrive()')
+            .. ' (' .. #path .. ' pts, ' .. string.format('%.0f', dist or 0) .. ' m)'
+    else
+        return ve('autopilotCtl.setRoute(nil); autopilotCtl.toggleDrive()')
+    end
+end
+
 function M.status()
     local path, dist = currentPath()
     return {

@@ -1,0 +1,11 @@
+{
+  "autopilot_toggle": {
+    "order": 1,
+    "title": "Autopilot: Toggle Autodrive",
+    "desc": "Engage or disengage the autopilot. With a navigation destination set, one press arms the steering servo and drives to it; press again to stop and disarm. With no route set it does nothing.",
+    "cat": "vehicle",
+    "ctx": "tlua",
+    "isBasic": true,
+    "onDown": "autopilotToggle()"
+  }
+}

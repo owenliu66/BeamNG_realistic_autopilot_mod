@@ -2086,7 +2086,7 @@ local function buildVizPath()
     while d <= d1 do
         local lx, ly, lz, cx, cy, cz = lanePointAt(d, z)
         if have then
-            add(pCX,pCY,pCZ, cx,cy,cz, 0.5,0.5,0.5)      -- gray route
+            add(pCX,pCY,pCZ, cx,cy,cz, 0.0,0.3,1.0)      -- blue route (vanilla reference)
             add(pLX,pLY,pLZ, lx,ly,lz, 0.0,1.0,0.0)      -- green lane path
         end
         pLX,pLY,pLZ, pCX,pCY,pCZ = lx,ly,lz, cx,cy,cz

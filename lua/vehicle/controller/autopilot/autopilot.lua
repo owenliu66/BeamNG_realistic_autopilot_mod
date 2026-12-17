@@ -1424,6 +1424,19 @@ nav = {
                              -- needs proper arc tracing before re-enabling.
     laneFilletScale = 0.7,   -- fillet radius = laneFilletScale * min(approach arm, exit arm).
                              -- Larger = rounder (gentler, but cuts a touch more inside).
+    laneCornerMinRad = 0.8,  -- a corner's TOTAL turn (approach->exit) must be >= this (rad,
+                             -- ~46 deg) to use the virtual corner. Rejects shallow lead-in
+                             -- vertices (which the run-extender would inflate into a fake 90
+                             -- deg L) and gentle curves -- the phantom / two-step / wrong-
+                             -- direction L. Raise to reserve the L for genuinely sharp corners.
+    laneCornerArmLen = 8.0,  -- m; length of each drawn L arm (visualizer). Arms are drawn
+                             -- ALONG the lane directions from the corner V, not to pivot-offset
+                             -- endpoints, so the L always reads as a proper corner.
+    laneCornerStableDist = 8.0, -- m; distance behind/ahead of the pivot used to sample the
+                             -- approach/exit DIRECTIONS. Anchoring to fixed arc-lengths (not
+                             -- the neighbour vertex) makes them robust to the route being
+                             -- re-rooted at the car each second.
+    vcCache        = nil,    -- per-corner lane-scalar cache (see buildCorner)
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
@@ -1717,8 +1730,123 @@ local function computeLaneScalar(pos, dirVec, progress)
     return offset
 end
 
--- Index of the first sharp corner (the pivot vertex) ahead of `progress` within `ahead` m.
--- Same sharpness criterion as upcomingTurn, but returns the vertex index (or nil).
+-- Arc-length / vertex helpers used by the shared corner model.
+-- Point on the route polyline at arc-length d (clamped). Returns x,y,z,seg.
+local function routePointAtArc(d)
+    local route = nav.route
+    if not route then return nil end
+    if d <= 0 then local p = route[1]; return p.x, p.y, p.z, 1 end
+    if d >= nav.routeLen then local p = route[#route]; return p.x, p.y, p.z, #route - 1 end
+    for i = 1, #route - 1 do
+        if nav.cumDist[i+1] >= d then
+            local a, b = route[i], route[i+1]
+            local segLen = nav.cumDist[i+1] - nav.cumDist[i]
+            local t = segLen > 0 and (d - nav.cumDist[i]) / segLen or 0
+            return a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t, a.z + (b.z-a.z)*t, i
+        end
+    end
+    local p = route[#route]; return p.x, p.y, p.z, #route - 1
+end
+
+-- Signed heading change at vertex k (segment k-1->k to segment k->k+1).
+local function vertexTurn(k)
+    local route = nav.route
+    if not route or k < 2 or k >= #route then return 0 end
+    local a, b, c = route[k-1], route[k], route[k+1]
+    return normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
+end
+
+-- Last vertex of the sharp run starting at kStart (a 90 deg turn spans several vertices).
+local function cornerRun(kStart)
+    local route = nav.route
+    local kEnd = kStart
+    while kEnd + 2 <= #route do
+        local a, b, c = route[kEnd], route[kEnd+1], route[kEnd+2]
+        local d = normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
+        if math.abs(d) >= nav.laneTurnMinRad * 0.5 then kEnd = kEnd + 1 else break end
+    end
+    return kEnd
+end
+
+-- Canonical corner model shared by the aim (computeVirtualCorner) and the visualizer
+-- (vizCorner) so they can never disagree. It:
+--   * merges a run of vertices into ONE corner and takes the SHARPEST vertex as the pivot
+--     (not the first vertex that trips the detector) -- removes the phantom L drawn on a
+--     shallow lead-in vertex;
+--   * gates on the corner's TOTAL turn (|approach->exit| >= laneCornerMinRad) so gentle
+--     curves and shallow lead-ins that the run-extender would inflate into a fake 90 deg
+--     corner are rejected (the two-step / wrong-direction L);
+--   * samples the approach/exit DIRECTIONS from fixed arc-lengths behind/ahead of the pivot
+--     (not the immediate neighbour vertex) and caches the lane scalars keyed by the pivot's
+--     WORLD position until the car passes it -- so the route being re-rooted at the car each
+--     second, and findBestRoad flickering between adjacent edges at the corner mouth, cannot
+--     flip the geometry frame-to-frame.
+-- Returns {kPivot,kEnd,dAx,dAy,dEx,dEy,as,es,turn,isLeft,Vx,Vy,t} or nil (not usable).
+local function buildCorner(kStart, z, progress)
+    local route = nav.route
+    if not route or #route < 3 then return nil end
+    if not kStart or kStart < 2 or kStart >= #route then return nil end
+    local kEnd = cornerRun(kStart)
+    if kEnd + 1 > #route then kEnd = #route - 1 end
+    if kEnd < kStart then return nil end
+    -- pivot = sharpest vertex in the run
+    local kPivot, best = kStart, 0
+    for k = kStart, kEnd do
+        local m = math.abs(vertexTurn(k))
+        if m > best then best = m; kPivot = k end
+    end
+    local px, py = route[kPivot].x, route[kPivot].y
+    -- stable approach direction: a fixed distance BEHIND the pivot
+    local bx, by = routePointAtArc(math.max(0, nav.cumDist[kPivot] - nav.laneCornerStableDist))
+    if not bx then return nil end
+    local dAx, dAy = px - bx, py - by
+    local L1 = math.sqrt(dAx*dAx + dAy*dAy)
+    if L1 < 1e-6 then return nil end
+    dAx, dAy = dAx/L1, dAy/L1
+    -- stable exit direction: a fixed distance AHEAD of the run end
+    local ex0, ey0 = route[kEnd].x, route[kEnd].y
+    local ax2, ay2 = routePointAtArc(math.min(nav.routeLen, nav.cumDist[kEnd] + nav.laneCornerStableDist))
+    if not ax2 then return nil end
+    local dEx, dEy = ax2 - ex0, ay2 - ey0
+    local L2 = math.sqrt(dEx*dEx + dEy*dEy)
+    if L2 < 1e-6 then return nil end
+    dEx, dEy = dEx/L2, dEy/L2
+    -- total-turn gate + turn sign (heading = atan2(east, north); left turn -> negative)
+    local turn = normalizeAngle(math.atan2(dEx, dEy) - math.atan2(dAx, dAy))
+    if math.abs(turn) < nav.laneCornerMinRad then return nil end
+    local isLeft = turn < 0
+    -- left-only gate: the inside lane is oncoming only for left turns (drive on the right).
+    if nav.laneVCLeftOnly > 0 and not isLeft then return nil end
+    -- lane scalars, cached per pivot world position until the car passes the pivot.
+    local key = string.format('%.1f,%.1f', px, py)
+    local c = nav.vcCache
+    local as, es
+    if c and c.key == key and progress < nav.cumDist[kPivot] then
+        as, es = c.as, c.es
+    else
+        as = computeLaneScalar(vec3(px, py, z), vec3(dAx, dAy, 0), progress) or 0
+        es = computeLaneScalar(vec3(ex0, ey0, z), vec3(dEx, dEy, 0), progress) or 0
+        nav.vcCache = {key = key, as = as, es = es}
+    end
+    -- intersection of the approach-lane and exit-lane lines (both pass through the pivot,
+    -- offset sideways by their lane scalar). This is the aim point V (the corner mouth).
+    local den = dAx*dEy - dAy*dEx
+    if math.abs(den) < 0.05 then return nil end   -- near-parallel: not a usable corner
+    local nAx, nAy = dAy, -dAx
+    local nEx, nEy = dEy, -dEx
+    local Px, Py = px + as*nAx, py + as*nAy
+    local Qx, Qy = px + es*nEx, py + es*nEy
+    local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
+    if t < 0 then return nil end   -- V lies behind the approach point: degenerate, fall back
+    local Vx, Vy = Px + t*dAx, Py + t*dAy
+    return {kPivot=kPivot, kEnd=kEnd, dAx=dAx, dAy=dAy, dEx=dEx, dEy=dEy,
+            as=as, es=es, turn=turn, isLeft=isLeft, Vx=Vx, Vy=Vy, t=t}
+end
+
+-- Index of the next usable INTERSECTION corner ahead of `progress` within `ahead` m.
+-- Returns (pivotIndex, runEnd). Merges the sharp run and returns its SHARPEST vertex as the
+-- pivot; the total-turn gate lives in buildCorner, so a run that turns out not to be a real
+-- corner simply yields nil from computeVirtualCorner / vizCorner (caller advances past kEnd).
 local function nextCornerIndex(progress, ahead)
     local route = nav.route
     if not route or #route < 3 then return nil end
@@ -1730,10 +1858,7 @@ local function nextCornerIndex(progress, ahead)
     for k = startIdx + 1, #route do
         if nav.cumDist[k] - progress > ahead then break end
         if k < #route then
-            local a, b, c = route[k-1], route[k], route[k+1]
-            local h1 = math.atan2(b.x - a.x, b.y - a.y)
-            local h2 = math.atan2(c.x - b.x, c.y - b.y)
-            local d = normalizeAngle(h2 - h1)
+            local d = vertexTurn(k)
             win[wn+1] = d; wn = wn + 1; winSum = winSum + d
             while wn > 0 and nav.cumDist[k] - nav.cumDist[k - wn + 1] > nav.laneArc do
                 winSum = winSum - win[1]
@@ -1741,69 +1866,33 @@ local function nextCornerIndex(progress, ahead)
                 win[wn] = nil; wn = wn - 1
             end
             if math.abs(d) >= nav.laneTurnSharp or math.abs(winSum) >= nav.laneTurnMinRad then
-                return k
+                local kEnd = cornerRun(k)
+                local kPivot, best = k, 0
+                for kk = k, kEnd do
+                    local m = math.abs(vertexTurn(kk))
+                    if m > best then best = m; kPivot = kk end
+                end
+                return kPivot, kEnd
             end
         end
     end
     return nil
 end
 
--- Virtual corner: the point where the APPROACH-lane line and the EXIT-lane line cross.
--- Aiming the look-ahead here makes the car drive straight along its lane to the corner mouth
--- then turn, instead of pure-pursuit chording across the corner (which clips the inside /
--- oncoming lane). Both lane lines pass through the corner pivot vertex, offset sideways by
--- each road's lane scalar. Returns (Vx, Vy) or nil (no usable corner / near-straight).
-local function computeVirtualCorner(kC, z, progress)
-    local route = nav.route
-    if not kC or kC < 2 or kC >= #route then return nil end
-    -- extend to the end of the sharp run (a 90 deg turn spans several polyline vertices)
-    local kEnd = kC
-    while kEnd + 2 <= #route do
-        local a, b, c = route[kEnd], route[kEnd+1], route[kEnd+2]
-        local d = normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
-        if math.abs(d) >= nav.laneTurnMinRad * 0.5 then kEnd = kEnd + 1 else break end
-    end
-    if kEnd + 1 > #route then return nil end
-    -- approach direction (segment into the corner) and exit direction (segment out of the run)
-    local a0, a1 = route[kC-1], route[kC]
-    local dAx, dAy = a1.x - a0.x, a1.y - a0.y
-    local L1 = math.sqrt(dAx*dAx + dAy*dAy)
-    if L1 < 1e-6 then return nil end
-    dAx, dAy = dAx/L1, dAy/L1
-    local e0, e1 = route[kEnd], route[kEnd+1]
-    local dEx, dEy = e1.x - e0.x, e1.y - e0.y
-    local L2 = math.sqrt(dEx*dEx + dEy*dEy)
-    if L2 < 1e-6 then return nil end
-    dEx, dEy = dEx/L2, dEy/L2
-    local den = dAx*dEy - dAy*dEx
-    if math.abs(den) < 0.05 then return nil end   -- near-straight: not a real corner
-    -- Left-only gate: the L-path prevents cutting the INSIDE lane, which is oncoming only for
-    -- LEFT turns (drive on the right). For RIGHT turns the inside is our curb side (benign) and
-    -- the L turns in too late/wide, so skip it (caller falls back to the normal lane look-ahead).
-    if nav.laneVCLeftOnly > 0 then
-        local dt = normalizeAngle(math.atan2(dEx, dEy) - math.atan2(dAx, dAy))
-        if dt > 0 then return nil end   -- right turn (clockwise) -> no virtual corner
-    end
-    -- lane scalar on each side (nil -> centreline 0)
-    local as = computeLaneScalar(vec3(a1.x, a1.y, z), vec3(dAx, dAy, 0), progress) or 0
-    local es = computeLaneScalar(vec3(e1.x, e1.y, z), vec3(dEx, dEy, 0), progress) or 0
-    -- geometric-right normals; both lane lines pass through the pivot vertex route[kC]
-    local nAx, nAy = dAy, -dAx
-    local nEx, nEy = dEy, -dEx
-    local px, py = route[kC].x, route[kC].y
-    local Px, Py = px + as*nAx, py + as*nAy
-    local Qx, Qy = px + es*nEx, py + es*nEy
-    local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
-    local Vx, Vy = Px + t*dAx, Py + t*dAy
+-- Controller aim at the virtual corner: returns the intersection point (Vx,Vy) of the
+-- approach-lane and exit-lane lines, so the car drives straight to the corner mouth then
+-- turns instead of chording across it. Uses the shared buildCorner model (merged pivot +
+-- total-turn gate + stable, cached directions). Returns nil when there is no usable corner
+-- (caller falls back to the normal lane look-ahead). laneFillet=1 rounds the aim with the
+-- arc sagitta (parked default 0 -- needs proper arc tracing to be clean).
+local function computeVirtualCorner(kStart, z, progress)
+    local c = buildCorner(kStart, z, progress)
+    if not c then return nil end
+    local dAx, dAy, dEx, dEy = c.dAx, c.dAy, c.dEx, c.dEy
+    local Vx, Vy = c.Vx, c.Vy
     if nav.laneFillet <= 0 then return Vx, Vy end
-    -- Fillet: round the sharp L with an arc of radius r tangent to both lane lines. Pull the
-    -- aim point from the vertex V toward the corner interior along the bisector by the arc
-    -- sagitta s = r*(1/sin(phi/2) - 1), where phi is the angle between the reversed approach
-    -- ray (-dA) and the exit ray (dE). r = laneFilletScale * min(approach arm, exit arm).
-    -- IMPORTANT: the raw V lies ON the approach-lane line, so aiming at it from far keeps the
-    -- car in its lane. The fillet aim is pulled INTO the corner, so it must only be used once
-    -- the car is inside the arc's tangent-in distance (trim = r/tan(phi/2) before V); farther
-    -- out we keep raw V (straight, in-lane). Otherwise the car turns in too early.
+    -- (parked) single-point fillet: pull V toward the corner interior along the bisector by
+    -- the arc sagitta s = r*(1/sin(phi/2)-1). Only used inside the tangent-in distance.
     local bisx, bisy = dEx - dAx, dEy - dAy
     local bL = math.sqrt(bisx*bisx + bisy*bisy)
     if bL < 1e-6 then return Vx, Vy end
@@ -1812,11 +1901,8 @@ local function computeVirtualCorner(kC, z, progress)
     local phi = math.acos(math.max(-1, math.min(1, cosphi)))
     local sinHalf = math.sin(phi * 0.5)
     if sinHalf < 1e-3 then return Vx, Vy end   -- near U-turn: no fillet
-    local armA = math.sqrt((a1.x-a0.x)*(a1.x-a0.x) + (a1.y-a0.y)*(a1.y-a0.y))
-    local armE = math.sqrt((e1.x-e0.x)*(e1.x-e0.x) + (e1.y-e0.y)*(e1.y-e0.y))
-    local r = nav.laneFilletScale * math.min(armA, armE)
-    -- only round once the car is within the tangent-in distance of the corner
-    local cornerDist = nav.cumDist[kC] - progress
+    local r = nav.laneFilletScale * nav.laneCornerStableDist
+    local cornerDist = nav.cumDist[c.kPivot] - progress
     local trim = r / math.tan(phi * 0.5)
     if cornerDist > trim then return Vx, Vy end
     local s = r * (1/sinHalf - 1)
@@ -2030,40 +2116,18 @@ local function lanePointAt(d, z)
     return cx + sc*diry, cy + sc*(-dirx), cz, cx, cy, cz   -- right normal = (diry,-dirx)
 end
 
--- Virtual-corner endpoints for the corner at vertex kC: approach-lane point P, corner V,
--- exit-lane point Q, and isLeft. Mirrors computeVirtualCorner but returns the pieces.
-local function vizCorner(kC, z, progress)
-    local route = nav.route
-    if not kC or kC < 2 or kC >= #route then return nil end
-    local kEnd = kC
-    while kEnd + 2 <= #route do
-        local a, b, c = route[kEnd], route[kEnd+1], route[kEnd+2]
-        local d = normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
-        if math.abs(d) >= nav.laneTurnMinRad * 0.5 then kEnd = kEnd + 1 else break end
-    end
-    if kEnd + 1 > #route then return nil end
-    local a0, a1 = route[kC-1], route[kC]
-    local dAx, dAy = a1.x - a0.x, a1.y - a0.y
-    local L1 = math.sqrt(dAx*dAx + dAy*dAy); if L1 < 1e-6 then return nil end
-    dAx, dAy = dAx/L1, dAy/L1
-    local e0, e1 = route[kEnd], route[kEnd+1]
-    local dEx, dEy = e1.x - e0.x, e1.y - e0.y
-    local L2 = math.sqrt(dEx*dEx + dEy*dEy); if L2 < 1e-6 then return nil end
-    dEx, dEy = dEx/L2, dEy/L2
-    local den = dAx*dEy - dAy*dEx
-    if math.abs(den) < 0.05 then return nil end
-    local dt = normalizeAngle(math.atan2(dEx, dEy) - math.atan2(dAx, dAy))
-    local isLeft = dt < 0
-    local as = computeLaneScalar(vec3(a1.x, a1.y, z), vec3(dAx, dAy, 0), progress) or 0
-    local es = computeLaneScalar(vec3(e1.x, e1.y, z), vec3(dEx, dEy, 0), progress) or 0
-    local nAx, nAy = dAy, -dAx
-    local nEx, nEy = dEy, -dEx
-    local px, py = route[kC].x, route[kC].y
-    local Px, Py = px + as*nAx, py + as*nAy
-    local Qx, Qy = px + es*nEx, py + es*nEy
-    local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
-    local Vx, Vy = Px + t*dAx, Py + t*dAy
-    return Px,Py, Vx,Vy, Qx,Qy, isLeft
+-- Virtual-corner L for the visualizer. Uses the shared buildCorner model, then draws the two
+-- arms ALONG the lane directions (P = V - arm*dA, Q = V + arm*dE) rather than to the pivot-
+-- offset endpoints -- so the L always reads as a proper corner even when the approach and
+-- exit lane offsets are legitimately on opposite sides (one-way approach -> two-way exit).
+-- Returns Px,Py, Vx,Vy, Qx,Qy, isLeft, or nil (no usable corner / right turn when left-only).
+local function vizCorner(kStart, z, progress)
+    local c = buildCorner(kStart, z, progress)
+    if not c then return nil end
+    local arm = nav.laneCornerArmLen
+    local Px, Py = c.Vx - arm*c.dAx, c.Vy - arm*c.dAy
+    local Qx, Qy = c.Vx + arm*c.dEx, c.Vy + arm*c.dEy
+    return Px, Py, c.Vx, c.Vy, Qx, Qy, c.isLeft
 end
 
 -- Build a Lua-table-literal string of draw segments for the GE to render. Each segment:
@@ -2093,17 +2157,19 @@ local function buildVizPath()
         have = true
         d = d + step
     end
-    -- corners ahead: draw the L (yellow) for the ones the controller would use
-    local kC = nextCornerIndex(prog, nav.vizLen)
+    -- corners ahead: draw the L (yellow) for the ones the controller would actually use.
+    -- buildCorner already applies the merge + total-turn gate + left-only filter, so a run
+    -- that is not a real corner returns nil and is skipped; we advance past the run end.
+    local kC, kEnd = nextCornerIndex(prog, nav.vizLen)
     local guard = 0
     while kC and guard < 8 do
-        local Px,Py,Vx,Vy,Qx,Qy,isLeft = vizCorner(kC, z, prog)
-        if Px and (isLeft or nav.laneVCLeftOnly <= 0) then
+        local Px,Py,Vx,Vy,Qx,Qy = vizCorner(kC, z, prog)
+        if Px then
             add(Px,Py,z, Vx,Vy,z, 1.0,1.0,0.0)
             add(Vx,Vy,z, Qx,Qy,z, 1.0,1.0,0.0)
         end
         guard = guard + 1
-        kC = nextCornerIndex(math.max(prog, nav.cumDist[kC] + 1), nav.vizLen)
+        kC, kEnd = nextCornerIndex(math.max(prog, (nav.cumDist[kEnd] or prog) + 1), nav.vizLen)
     end
     -- current look-ahead target: red cross + car->target line (only while navigating, so an
     -- idle/stale targetX,Y doesn't draw a line to the origin)
@@ -2157,6 +2223,7 @@ function M.setRoute(path)
     nav.route = route
     nav.cumDist, nav.routeLen = buildCumDist(route)
     nav.idx = 1
+    nav.vcCache = nil   -- new route -> drop the per-corner lane-scalar/direction cache
     nav.routeChanges = (nav.routeChanges or 0) + 1   -- diagnostic: in-game re-route count
     -- Acquire the true nearest point immediately (the car is not necessarily at the
     -- route start -- e.g. a respawn moved it elsewhere on the map).
@@ -2250,7 +2317,7 @@ function M.navStatus()
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner, laneFillet, laneFilletScale, laneVCLeftOnly)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner, laneFillet, laneFilletScale, laneVCLeftOnly, laneCornerMinRad, laneCornerArmLen)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -2269,8 +2336,10 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneFillet ~= nil then nav.laneFillet = laneFillet end
     if laneFilletScale ~= nil then nav.laneFilletScale = laneFilletScale end
     if laneVCLeftOnly ~= nil then nav.laneVCLeftOnly = laneVCLeftOnly end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly)
+    if laneCornerMinRad ~= nil then nav.laneCornerMinRad = laneCornerMinRad end
+    if laneCornerArmLen ~= nil then nav.laneCornerArmLen = laneCornerArmLen end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d cornerMin=%.2f armLen=%.1f',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly, nav.laneCornerMinRad, nav.laneCornerArmLen)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state

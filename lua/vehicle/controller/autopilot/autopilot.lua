@@ -1405,6 +1405,10 @@ nav = {
     laneOffsetMax  = 4.0,    -- clamp on the lateral offset (m), guards bad radius data
     laneAtLookAhead = 1,     -- 1 = look up the lane model at the look-ahead point (correct
                              -- through turns); 0 = at the car position (old, wrong-lane bug).
+    laneVirtualCorner = 1,   -- 1 = at a sharp corner, aim at the VIRTUAL CORNER (where the
+                             -- approach-lane line and exit-lane line cross) instead of a point
+                             -- `la` along the polyline. Pure-pursuit otherwise chords the corner
+                             -- and clips the inside (oncoming) lane. 0 = plain look-ahead.
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
@@ -1668,6 +1672,79 @@ local function computeLaneScalar(pos, dirVec, progress)
     return offset
 end
 
+-- Index of the first sharp corner (the pivot vertex) ahead of `progress` within `ahead` m.
+-- Same sharpness criterion as upcomingTurn, but returns the vertex index (or nil).
+local function nextCornerIndex(progress, ahead)
+    local route = nav.route
+    if not route or #route < 3 then return nil end
+    local startIdx = 1
+    for k = 1, #route - 1 do
+        if nav.cumDist[k+1] >= progress then startIdx = k break end
+    end
+    local win, winSum, wn = {}, 0.0, 0
+    for k = startIdx + 1, #route do
+        if nav.cumDist[k] - progress > ahead then break end
+        if k < #route then
+            local a, b, c = route[k-1], route[k], route[k+1]
+            local h1 = math.atan2(b.x - a.x, b.y - a.y)
+            local h2 = math.atan2(c.x - b.x, c.y - b.y)
+            local d = normalizeAngle(h2 - h1)
+            win[wn+1] = d; wn = wn + 1; winSum = winSum + d
+            while wn > 0 and nav.cumDist[k] - nav.cumDist[k - wn + 1] > nav.laneArc do
+                winSum = winSum - win[1]
+                for j = 1, wn - 1 do win[j] = win[j+1] end
+                win[wn] = nil; wn = wn - 1
+            end
+            if math.abs(d) >= nav.laneTurnSharp or math.abs(winSum) >= nav.laneTurnMinRad then
+                return k
+            end
+        end
+    end
+    return nil
+end
+
+-- Virtual corner: the point where the APPROACH-lane line and the EXIT-lane line cross.
+-- Aiming the look-ahead here makes the car drive straight along its lane to the corner mouth
+-- then turn, instead of pure-pursuit chording across the corner (which clips the inside /
+-- oncoming lane). Both lane lines pass through the corner pivot vertex, offset sideways by
+-- each road's lane scalar. Returns (Vx, Vy) or nil (no usable corner / near-straight).
+local function computeVirtualCorner(kC, z, progress)
+    local route = nav.route
+    if not kC or kC < 2 or kC >= #route then return nil end
+    -- extend to the end of the sharp run (a 90 deg turn spans several polyline vertices)
+    local kEnd = kC
+    while kEnd + 2 <= #route do
+        local a, b, c = route[kEnd], route[kEnd+1], route[kEnd+2]
+        local d = normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
+        if math.abs(d) >= nav.laneTurnMinRad * 0.5 then kEnd = kEnd + 1 else break end
+    end
+    if kEnd + 1 > #route then return nil end
+    -- approach direction (segment into the corner) and exit direction (segment out of the run)
+    local a0, a1 = route[kC-1], route[kC]
+    local dAx, dAy = a1.x - a0.x, a1.y - a0.y
+    local L1 = math.sqrt(dAx*dAx + dAy*dAy)
+    if L1 < 1e-6 then return nil end
+    dAx, dAy = dAx/L1, dAy/L1
+    local e0, e1 = route[kEnd], route[kEnd+1]
+    local dEx, dEy = e1.x - e0.x, e1.y - e0.y
+    local L2 = math.sqrt(dEx*dEx + dEy*dEy)
+    if L2 < 1e-6 then return nil end
+    dEx, dEy = dEx/L2, dEy/L2
+    local den = dAx*dEy - dAy*dEx
+    if math.abs(den) < 0.05 then return nil end   -- near-straight: not a real corner
+    -- lane scalar on each side (nil -> centreline 0)
+    local as = computeLaneScalar(vec3(a1.x, a1.y, z), vec3(dAx, dAy, 0), progress) or 0
+    local es = computeLaneScalar(vec3(e1.x, e1.y, z), vec3(dEx, dEy, 0), progress) or 0
+    -- geometric-right normals; both lane lines pass through the pivot vertex route[kC]
+    local nAx, nAy = dAy, -dAx
+    local nEx, nEy = dEy, -dEx
+    local px, py = route[kC].x, route[kC].y
+    local Px, Py = px + as*nAx, py + as*nAy
+    local Qx, Qy = px + es*nEx, py + es*nEy
+    local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
+    return Px + t*dAx, Py + t*dAy
+end
+
 -- Disengage navigation and release the servo (arrival or lost route).
 local function navDisarm(reason)
     nav.active = false
@@ -1759,21 +1836,41 @@ navStep = function(sdt)
             end
             nav.laneScalar = computeLaneScalar(qPos, qDir, progress)
         end
-        local sc = nav.laneScalar
-        if sc and sc ~= 0 and laSeg and laSeg >= 1 and laSeg < #nav.route then
-            local ax, ay = nav.route[laSeg].x, nav.route[laSeg].y
-            local bx, by = nav.route[laSeg+1].x, nav.route[laSeg+1].y
-            local dx, dy = bx - ax, by - ay
-            local L = math.sqrt(dx * dx + dy * dy)
-            if L > 0 then
-                -- geometric-RIGHT unit normal = (Ty, -Tx); the scalar already carries the side
-                nav.targetX = laX + sc * (dy / L)
-                nav.targetY = laY + sc * (-dx / L)
+        -- Virtual corner: when the next sharp corner is within one look-ahead hop (the
+        -- regime where pure-pursuit would chord across it), aim at the intersection of the
+        -- approach-lane and exit-lane lines -> drive to the corner mouth then turn, clearing
+        -- the inside/oncoming lane. Farther out, use the normal lane-offset look-ahead (which
+        -- follows the road curve). laneVirtualCorner=0 disables.
+        local vcx, vcy
+        if nav.laneVirtualCorner > 0 then
+            local scanAhead = (nav.laneScanAhead and nav.laneScanAhead > 0) and nav.laneScanAhead or (nav.routeLen - progress)
+            scanAhead = math.max(scanAhead, nav.laneTurnAhead)
+            local kC = nextCornerIndex(progress, scanAhead)
+            if kC and (nav.cumDist[kC] - progress) <= la + 2.0 then
+                vcx, vcy = computeVirtualCorner(kC, pos.z, progress)
+            end
+        end
+        if vcx then
+            nav.targetX, nav.targetY = vcx, vcy
+            nav.virtCorner = 1
+        else
+            nav.virtCorner = 0
+            local sc = nav.laneScalar
+            if sc and sc ~= 0 and laSeg and laSeg >= 1 and laSeg < #nav.route then
+                local ax, ay = nav.route[laSeg].x, nav.route[laSeg].y
+                local bx, by = nav.route[laSeg+1].x, nav.route[laSeg+1].y
+                local dx, dy = bx - ax, by - ay
+                local L = math.sqrt(dx * dx + dy * dy)
+                if L > 0 then
+                    -- geometric-RIGHT unit normal = (Ty, -Tx); the scalar already carries the side
+                    nav.targetX = laX + sc * (dy / L)
+                    nav.targetY = laY + sc * (-dx / L)
+                else
+                    nav.targetX, nav.targetY = laX, laY
+                end
             else
                 nav.targetX, nav.targetY = laX, laY
             end
-        else
-            nav.targetX, nav.targetY = laX, laY
         end
     else
         nav.targetX, nav.targetY = laX, laY
@@ -1815,7 +1912,7 @@ navStep = function(sdt)
             local b = nav.traceBuf
             local d = nav.laneDbg
             b[#b+1] = {t=obj:getSimTime(), prog=progress, sp=speed, off=nav.laneScalar,
-                       sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead,
+                       sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead, vc=nav.virtCorner or 0,
                        ourLanes=d and d.ourLanes or -1, theirLanes=d and d.theirLanes or -1,
                        laneW=d and d.laneW or 0, cs=d and d.correctSign or 0}
             if #b >= 400 then nav.traceOn = false end
@@ -1930,10 +2027,11 @@ function M.navStatus()
         laneOffset = nav.laneScalar,
         laneSide = nav.laneSide,
         turnSign = nav.turnSign,
+        virtCorner = nav.virtCorner,
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -1948,8 +2046,9 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneTurnSharp then nav.laneTurnSharp = laneTurnSharp end
     if laneScanAhead ~= nil then nav.laneScanAhead = laneScanAhead end
     if laneAtLookAhead ~= nil then nav.laneAtLookAhead = laneAtLookAhead end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead)
+    if laneVirtualCorner ~= nil then nav.laneVirtualCorner = laneVirtualCorner end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state
@@ -1970,8 +2069,8 @@ function M.navTrace(on)
     local out = {}
     for i = 1, #b do
         local s = b[i]
-        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f ourL%d theirL%d laneW%.1f cs%+d',
-            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0,
+        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f vc%d ourL%d theirL%d laneW%.1f cs%+d',
+            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0, s.vc or 0,
             s.ourLanes or -1, s.theirLanes or -1, s.laneW or 0, s.cs or 0)
     end
     return table.concat(out, '\n')

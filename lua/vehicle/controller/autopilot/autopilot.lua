@@ -1390,10 +1390,13 @@ nav = {
     -- does. See computeLaneScalar below for the full model.
     laneFollow     = 1,      -- 1 = offset into a lane, 0 = follow the centreline (old behaviour)
     laneSide       = 0,      -- correct side: 0 = auto from rightHandDrive, +1 = right, -1 = left
-    laneTurnAhead  = 30.0,   -- min m ahead used to read the upcoming turn for lane selection
-    laneTurnTime   = 6.0,    -- s: window also grows with speed (ahead >= speed*laneTurnTime).
-                             -- Larger = the turn-side lane is selected earlier, giving room to
-                             -- merge before the corner (at 70 km/h, 6 s ~= 116 m of lead).
+    laneTurnAhead  = 30.0,   -- floor on the detection horizon (m)
+    laneTurnTime   = 6.0,    -- (legacy) speed-scaled horizon; superseded by laneScanAhead below.
+    laneScanAhead  = 0,      -- m: how far ahead along the route to look for the first sharp
+                             -- corner. 0 = scan the WHOLE remaining route, so the turn-side lane
+                             -- is chosen the INSTANT a corner is known to lie ahead, independent
+                             -- of speed (the earliest possible decision). Set >0 to cap the
+                             -- horizon (e.g. 120) if you prefer to merge only when closer.
     laneTurnMinRad = 0.35,   -- heading change (rad) over laneArc that counts as a turn (~20 deg)
     laneTurnSharp  = 0.30,   -- a SINGLE vertex turning >= this (rad, ~17 deg) is a corner outright
     laneArc        = 35.0,   -- m: heading change is accumulated only over this short arc, so a
@@ -1626,8 +1629,18 @@ local function computeLaneScalar(pos, dirVec, progress)
     -- overrides (0=auto).
     local rhs = mapmgr.rules and mapmgr.rules.rightHandDrive
     local correctSign = (nav.laneSide and nav.laneSide ~= 0) and nav.laneSide or (rhs and -1 or 1)
-    -- upcoming turn (first corner within a speed-aware window)
-    local ahead = math.max(nav.laneTurnAhead, nav.speed * nav.laneTurnTime)
+    -- upcoming turn. Detection horizon is decoupled from speed: by default (laneScanAhead=0)
+    -- we scan the WHOLE remaining route, so the first sharp corner anywhere ahead is found
+    -- immediately and we start merging into its lane as early as physically possible. A
+    -- >0 laneScanAhead caps that horizon. laneTurnAhead is a floor so we always look at least
+    -- that far (covers the case where the corner is just past a very short route tail).
+    local ahead
+    if nav.laneScanAhead and nav.laneScanAhead > 0 then
+        ahead = nav.laneScanAhead
+    else
+        ahead = nav.routeLen - progress
+    end
+    ahead = math.max(ahead, nav.laneTurnAhead)
     local turnSign = upcomingTurn(progress, ahead)
     nav.turnSign = turnSign
     -- lane choice:
@@ -1890,7 +1903,7 @@ function M.navStatus()
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -1903,8 +1916,9 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneArc then nav.laneArc = laneArc end
     if laneTurnMinRad then nav.laneTurnMinRad = laneTurnMinRad end
     if laneTurnSharp then nav.laneTurnSharp = laneTurnSharp end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d turnTime=%.1fs arc=%.0fm minRad=%.2f sharp=%.2f',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneTurnTime, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp)
+    if laneScanAhead ~= nil then nav.laneScanAhead = laneScanAhead end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state

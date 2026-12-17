@@ -7,8 +7,9 @@
 
 **Live state at end of session 6b:** menu control restored (`menuSyncPaused=false`), controller **disarmed**, `errors=0 dead=false`, ETK 844 id 57536 cruising ~60 km/h on `smallgrid`. Shipped defaults = at-speed `kp50 kd8 ki10 intMax8`. The player's ETK preset (`kp30 kd4 ki10`) still overrides defaults — update or delete the preset's vars to use the baked values.
 
-## NEXT SESSION — M3 guidance (Pure Pursuit / Stanley)
-- **M0–M2c milestones: DONE.** M0 (inspection), M1 (part install), M2 (plant ID + closed-loop tuning), M2c (tuning-menu sliders). **M3** (guidance controller: Pure Pursuit / Stanley + throttle/brake) is next.
+## NEXT SESSION — M4 speed control
+- **M0–M3 milestones: DONE.** M0 (instrumentation/ground truth), M1 (part install + controller lifecycle), M2 (torque-only steering / wiggle), M3 (telemetry + plant identification: 22-col CSV recorder, open-loop staircase §4.1, closed-loop sweeps §5.8/§5.10/§5.10b/§5.10c, sine Bode §5.10d with phase margin >45° at crossover).
+- **M4** = speed control (throttle/brake via `electrics.values` or the vehicle controller's input path) + gear handling. Acceptance: car holds a target speed to ±2 km/h on a straight, stops on demand.
 - **`kp50` is near the `$ap_kp` slider ceiling (60).** To push P further at higher speeds, raise both the jbeam `maxDis`/`max` and the `TUNE_MAP` `hi`.
 - **Only 60 km/h swept.** Next: sweep speed (30/60/90/120 km/h) for the optimal-gains-vs-speed curve, and the §5.3.3 disturbance-vs-speed curve (`physF` vs wheel angle per speed bin) with the tap.
 - **`kff` is inert for the square-wave track** (`refRate=0`) — to test reference-rate feedforward (§5.3.6) use `wiggle()`/`step()` instead of `track()`.
@@ -558,11 +559,17 @@ Mod root: `C:\Users\davor\AppData\Local\BeamNG\BeamNG.drive\current\mods\unpacke
 
 ## 9. Roadmap
 
-**M0** — inspection kit: **DONE** (sessions 1–2).
-**M1** — part install + controller lifecycle: **DONE** (session 2, §3).
-**M2** — plant ID + closed-loop tuning: **DONE** (sessions 5–6b). Plant re-measured with the tap (§4.1/§4.2); closed-loop parking sweep (§5.8, winner `kp45 kd8 ki0`); at-speed sweeps (§5.10, §5.10b, §5.10c, winner **`kp50 kd8 ki10 intMax8`**); sine tracking validation (§5.10d, bandwidth ≈ 1.5 Hz). **Tuned at-speed defaults baked into the mod** (jbeam + Lua, session 6b).
-**M2c** — tuning-menu sliders: **DONE** (sessions 2–6, §5.2). 9 sliders + 1 switch, all verified live.
-**M3** — guidance controller (Pure Pursuit / Stanley; throttle and brake via `electrics.values` or powertrain, not AI) → **M4** routing (reuse the level's AI nav graph; VLUA `ai` has `setPath`, `driveUsingPath`, `spanMap`, `dumpCurrentRoute` — but `ai.isDriving()` must stay **false** or FFB dies; traffic AI is harmless) → **M5** destination picker UI (GE side) → **M6** packaging (rename mod, real slot strategy per model family, move wheel-hardware limits out of the per-car tuning menu — `$ap_fmax`/`$ap_filt` are wheel-hardware knobs that are currently per-car, and `slewMax` belongs there too).
+| # | Deliverable | Status |
+|---|---|---|
+| **M0** | Instrumentation / ground truth (read hydros, dump steering path, confirm torque injection) | **DONE** (sessions 1–2) |
+| **M1** | Mod skeleton + part visible in parts menu + controller lifecycle | **DONE** (session 2, §3) |
+| **M2** | Torque-only steering (wiggle the wheel, FFB reproduces it on hardware) | **DONE** (sessions 2–3, §5.5) |
+| **M3** | Telemetry + plant identification (CSV recorder, staircase plant ID, closed-loop sweeps, Bode/phase validation, chosen Kp/Kd with ≥45° phase margin) | **DONE** (sessions 4–6b, §4/§5.6–§5.10d) |
+| **M4** | Speed control (throttle/brake via electrics or powertrain input path) + gear handling | **NEXT** |
+| **M5** | Route following with the wheel-angle loop closed (Pure Pursuit / Stanley) | — |
+| **M6** | Destination picking + routing on the AI nav graph, route preview drawn in-world | — |
+| **M7** | Safety & arbitration: driver override, e-stop, collision abort, graceful disengage | — |
+| **M8** | Polish: CEF UI, per-vehicle presets, save/load, mod packaging | — |
 
-**Remaining from M2 (not blocking M3):** disturbance-vs-speed curve with the tap (§5.3.3), friction split (5), band-split FF (7), sign auto-detect (8), `kff` sweep (§5.3.6), speed-vs-gains curve.
+**Remaining from M3 (not blocking M4):** disturbance-vs-speed curve with the tap (§5.3.3), friction split (5), band-split FF (7), sign auto-detect (8), `kff` sweep (§5.3.6), speed-vs-gains curve.
 

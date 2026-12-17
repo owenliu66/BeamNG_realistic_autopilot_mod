@@ -1390,7 +1390,8 @@ nav = {
     -- does. See computeLaneScalar below for the full model.
     laneFollow     = 1,      -- 1 = offset into a lane, 0 = follow the centreline (old behaviour)
     laneSide       = 0,      -- correct side: 0 = auto from rightHandDrive, +1 = right, -1 = left
-    laneTurnAhead  = 25.0,   -- m ahead used to read the upcoming turn for lane selection
+    laneTurnAhead  = 30.0,   -- min m ahead used to read the upcoming turn for lane selection
+    laneTurnTime   = 3.0,    -- s: window also grows with speed (ahead >= speed*laneTurnTime)
     laneTurnMinRad = 0.20,   -- heading change (rad) that counts as a turn (~11 deg)
     laneOffsetMax  = 4.0,    -- clamp on the lateral offset (m), guards bad radius data
     laneAcc        = 0,      -- scalar recompute timer
@@ -1534,27 +1535,35 @@ local function flipLanes(s)
     return table.concat(o)
 end
 
--- Normalized 2D tangent of the route at arc-length `dist`.
-local function tangentAt(dist)
+-- First significant corner along the route within `ahead` metres of `progress`.
+-- Returns +1 (right / clockwise) or -1 (left) or 0 (straight). Scanning forward to the
+-- FIRST corner (rather than comparing the window's two endpoint tangents) avoids the
+-- cancellation that happens when a whole turn sits inside a long window.
+local function upcomingTurn(progress, ahead)
     local route = nav.route
-    if not route or #route < 2 then return nil end
-    if dist >= nav.routeLen then dist = nav.routeLen - 1e-3 end
-    if dist < 0 then dist = 0 end
-    for i = 1, #route - 1 do
-        if nav.cumDist[i+1] >= dist then
-            local ax, ay = route[i].x, route[i].y
-            local bx, by = route[i+1].x, route[i+1].y
-            local dx, dy = bx - ax, by - ay
-            local L = math.sqrt(dx * dx + dy * dy)
-            if L > 0 then return { x = dx / L, y = dy / L } end
-            return nil
+    if not route or #route < 3 then return 0 end
+    local startIdx = 1
+    for k = 1, #route - 1 do
+        if nav.cumDist[k+1] >= progress then startIdx = k break end
+    end
+    local cum = 0
+    for k = startIdx + 1, #route do
+        if nav.cumDist[k] - progress > ahead then break end
+        if k < #route then
+            local a, b, c = route[k-1], route[k], route[k+1]
+            local h1 = math.atan2(b.x - a.x, b.y - a.y)
+            local h2 = math.atan2(c.x - b.x, c.y - b.y)
+            cum = cum + normalizeAngle(h2 - h1)
+            if math.abs(cum) >= nav.laneTurnMinRad then
+                return (cum > 0) and 1 or -1
+            end
         end
     end
-    return nil
+    return 0
 end
 
--- Signed lateral offset (m) to apply toward the geometric-RIGHT normal.
--- Returns nil when the graph is unavailable (caller then keeps the centreline).
+-- Signed lateral offset (m) toward the geometric-RIGHT normal.
+-- Returns nil when the graph is unavailable (caller keeps the centreline).
 local function computeLaneScalar(pos, dirVec, progress)
     local md = mapmgr and mapmgr.mapData
     if not md or not md.graph then return nil end
@@ -1565,37 +1574,47 @@ local function computeLaneScalar(pos, dirVec, progress)
     local r1 = md.radius[n1] or edge.inRadius  or 4.0
     local r2 = md.radius[n2] or edge.outRadius or 4.0
     local halfWidth = (r1 + r2) * 0.5
-    -- orient the lanes string to our travel direction (n1 -> n2)
-    local lanes, laneCount
+    -- orient the lanes string to our travel direction (n1 -> n2); '+' = lane legal for us
+    local lanes, laneCount, ourLanes
     if edge.lanes and #edge.lanes > 0 then
         lanes = edge.lanes
         if edge.inNode and edge.inNode ~= n1 then lanes = flipLanes(lanes) end
         laneCount = #lanes
+        ourLanes = 0
+        for i = 1, laneCount do if lanes:sub(i, i) == '+' then ourLanes = ourLanes + 1 end end
     else
         laneCount = edge.oneWay and 1 or 2
+        ourLanes = edge.oneWay and laneCount or (laneCount - math.floor(laneCount / 2))
     end
     if laneCount < 1 then laneCount = 1 end
+    if ourLanes < 1 then ourLanes = 1 end
+    local theirLanes = laneCount - ourLanes
     local laneW = (r1 + r2) / laneCount
     -- correct side: rightHandDrive means the driver sits on the RIGHT of the car, so
-    -- traffic keeps to the LEFT of the road; rightHandDrive=false => drive on the RIGHT.
-    -- (Matches ai.getEdgeLaneConfig: for rightHandDrive=false it builds lanes "-+", i.e.
-    -- the travel-direction '+' lanes on the right.) nav.laneSide overrides (0=auto).
+    -- traffic keeps to the LEFT; rightHandDrive=false => drive on the RIGHT. nav.laneSide
+    -- overrides (0=auto).
     local rhs = mapmgr.rules and mapmgr.rules.rightHandDrive
     local correctSign = (nav.laneSide and nav.laneSide ~= 0) and nav.laneSide or (rhs and -1 or 1)
-    -- upcoming turn direction along the route (clockwise / right = +)
-    local tNow   = tangentAt(progress)
-    local tAhead = tangentAt(math.min(progress + nav.laneTurnAhead, nav.routeLen))
-    local turnSign = 0
-    if tNow and tAhead then
-        local d = normalizeAngle(math.atan2(tAhead.x, tAhead.y) - math.atan2(tNow.x, tNow.y))
-        if d >  nav.laneTurnMinRad then turnSign =  1
-        elseif d < -nav.laneTurnMinRad then turnSign = -1 end
+    -- upcoming turn (first corner within a speed-aware window)
+    local ahead = math.max(nav.laneTurnAhead, nav.speed * nav.laneTurnTime)
+    local turnSign = upcomingTurn(progress, ahead)
+    -- lane choice:
+    --   one-way (no oncoming lanes on this edge): all lanes are legal, so take the lane on
+    --     the TURN side -- this is what selects the LEFT lane for a left turn.
+    --   two-way: our lanes are confined to the correct side. Hug the curb when going
+    --     straight or turning to our side; pull to the inner lane (nearest the centre)
+    --     when turning across (e.g. a left turn on a right-side road).
+    local offset
+    if theirLanes <= 0 then
+        local side = (turnSign ~= 0) and turnSign or correctSign
+        offset = side * (halfWidth - laneW * 0.5)
+    elseif turnSign == 0 or turnSign == correctSign then
+        offset = correctSign * (halfWidth - laneW * 0.5)
+    else
+        offset = correctSign * (laneW * 0.5)
     end
-    -- hug the correct-side curb unless turning across to the other side
-    local pickOuter = (turnSign == 0) or (turnSign == correctSign)
-    local mag = pickOuter and (halfWidth - laneW * 0.5) or (laneW * 0.5)
-    mag = clamp(mag, 0, nav.laneOffsetMax)
-    return correctSign * mag
+    offset = clamp(offset, -nav.laneOffsetMax, nav.laneOffsetMax)
+    return offset
 end
 
 -- Disengage navigation and release the servo (arrival or lost route).

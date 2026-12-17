@@ -2090,7 +2090,7 @@ function M.navStatus()
     }
 end
 
-function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner)
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius, laneFollow, laneSide, laneTurnTime, laneArc, laneTurnMinRad, laneTurnSharp, laneScanAhead, laneAtLookAhead, laneVirtualCorner, laneFillet, laneFilletScale)
     if kpSteer then nav.kpSteer = kpSteer end
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
@@ -2106,8 +2106,10 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneScanAhead ~= nil then nav.laneScanAhead = laneScanAhead end
     if laneAtLookAhead ~= nil then nav.laneAtLookAhead = laneAtLookAhead end
     if laneVirtualCorner ~= nil then nav.laneVirtualCorner = laneVirtualCorner end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner)
+    if laneFillet ~= nil then nav.laneFillet = laneFillet end
+    if laneFilletScale ~= nil then nav.laneFilletScale = laneFilletScale end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale)
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state

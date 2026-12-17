@@ -1412,8 +1412,11 @@ nav = {
                              -- approach-lane line and exit-lane line cross) instead of a point
                              -- `la` along the polyline. Pure-pursuit otherwise chords the corner
                              -- and clips the inside (oncoming) lane. 0 = plain look-ahead.
-    laneFillet = 1,          -- 1 = round the virtual corner with an arc (fillet) so the L is
+    laneFillet = 0,          -- 1 = round the virtual corner with an arc (fillet) so the L is
                              -- trackable / less violent; 0 = sharp L (aim exactly at the vertex).
+                             -- Default 0: raw L is clean for chained corners (verified). The
+                             -- single-point fillet aim bulges the wrong side on left turns --
+                             -- needs proper arc tracing before re-enabling.
     laneFilletScale = 0.7,   -- fillet radius = laneFilletScale * min(approach arm, exit arm).
                              -- Larger = rounder (gentler, but cuts a touch more inside).
     laneAcc        = 0,      -- scalar recompute timer

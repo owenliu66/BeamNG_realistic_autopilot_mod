@@ -1403,6 +1403,10 @@ nav = {
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
+    -- debug trace recorder (off by default; toggle via autopilotCtl.navTrace(true))
+    traceOn        = false,
+    traceBuf       = nil,
+    traceAcc       = 0,
 }
 
 local function normalizeAngle(a)
@@ -1762,6 +1766,19 @@ navStep = function(sdt)
     end
     S.refRate = 0
 
+    -- Debug trace recorder: sample the lane-decision state so a drive can be replayed
+    -- offline (read autopilotCtl.navTrace() after driving). Guarded off by default.
+    if nav.traceOn then
+        nav.traceAcc = nav.traceAcc + sdt
+        if nav.traceAcc >= 0.4 then
+            nav.traceAcc = 0
+            local b = nav.traceBuf
+            b[#b+1] = {t=obj:getSimTime(), prog=progress, sp=speed, off=nav.laneScalar,
+                       sign=nav.turnSign, ct=nav.crossTrack, la=nav.lookahead}
+            if #b >= 400 then nav.traceOn = false end
+        end
+    end
+
     return true
 end
 
@@ -1888,6 +1905,30 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneTurnSharp then nav.laneTurnSharp = laneTurnSharp end
     return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d turnTime=%.1fs arc=%.0fm minRad=%.2f sharp=%.2f',
         nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneTurnTime, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp)
+end
+
+-- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state
+-- (progress, speed, laneOffset, turnSign, crossTrack, lookahead) every 0.4 s; navTrace()
+-- returns a compact trace; navTrace(false) stops. Returns a summary string.
+function M.navTrace(on)
+    if on == true then
+        nav.traceBuf = {}
+        nav.traceAcc = 0
+        nav.traceOn = true
+        return 'navTrace: recording'
+    elseif on == false then
+        nav.traceOn = false
+        return 'navTrace: stopped, n='..(nav.traceBuf and #nav.traceBuf or 0)
+    end
+    local b = nav.traceBuf
+    if not b then return 'navTrace: no buffer' end
+    local out = {}
+    for i = 1, #b do
+        local s = b[i]
+        out[i] = string.format('t%.1f prog%.0f sp%.1f off%.2f sign%+d ct%.1f la%.0f',
+            s.t, s.prog or 0, s.sp or 0, s.off or 0, s.sign or 0, s.ct or 0, s.la or 0)
+    end
+    return table.concat(out, '\n')
 end
 
 return M

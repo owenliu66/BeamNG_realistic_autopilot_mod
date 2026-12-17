@@ -1385,6 +1385,9 @@ nav = {
     speed      = 0,       -- current speed (m/s)
     crossTrack = 0,       -- perpendicular distance to the route (m)
     reacquireDist = 40.0, -- if crossTrack exceeds this, full-scan to re-acquire
+    progressSlack = 8.0,  -- m: forward-only progress clamp tolerance (noise). Prevents the
+                          -- nearest-point search from snapping to an earlier/parallel leg on
+                          -- side-by-side one-way roads or looping routes (the progress->0 bug).
     -- Lane keeping: offset the look-ahead target sideways off the centreline into a
     -- lane, using the game's own nav graph (mapmgr.mapData) the way the AI's driveInLane
     -- does. See computeLaneScalar below for the full model.
@@ -1409,6 +1412,10 @@ nav = {
                              -- approach-lane line and exit-lane line cross) instead of a point
                              -- `la` along the polyline. Pure-pursuit otherwise chords the corner
                              -- and clips the inside (oncoming) lane. 0 = plain look-ahead.
+    laneFillet = 1,          -- 1 = round the virtual corner with an arc (fillet) so the L is
+                             -- trackable / less violent; 0 = sharp L (aim exactly at the vertex).
+    laneFilletScale = 0.7,   -- fillet radius = laneFilletScale * min(approach arm, exit arm).
+                             -- Larger = rounder (gentler, but cuts a touch more inside).
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
@@ -1460,6 +1467,7 @@ local function nearestOnRoute(px, py, pz, fullScan)
 
     local bestDist = math.huge
     local bestDistAlong = 0
+    local idxBefore = nav.idx
 
     local startIdx, endIdx
     if fullScan then
@@ -1494,6 +1502,28 @@ local function nearestOnRoute(px, py, pz, fullScan)
             nav.idx = i
             bestDistAlong = nav.cumDist[i] + t * segDist3D(ax, ay, az, bx, by, bz)
         end
+    end
+
+    -- Forward-only clamp (normal tracking): the vehicle advances along the route, so forbid a
+    -- large BACKWARD jump. On side-by-side one-way roads / looping routes the nearest polyline
+    -- point can be an earlier leg a few metres away, which collapsed progress to 0 and broke the
+    -- corner gate. Reject that and project onto the last-trusted segment instead. fullScan (a
+    -- fresh route or a genuine re-acquire) is allowed to move freely.
+    if not fullScan and nav.progress ~= nil and bestDistAlong < nav.progress - nav.progressSlack then
+        local i = idxBefore
+        local ax, ay, az = route[i].x, route[i].y, route[i].z or 0
+        local bx, by, bz = route[i+1].x, route[i+1].y, route[i+1].z or 0
+        local abx, aby, abz = bx - ax, by - ay, bz - az
+        local abLen2 = abx * abx + aby * aby + abz * abz
+        local t = 0
+        if abLen2 > 0 then
+            t = math.max(0, math.min(1, ((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / abLen2))
+        end
+        local cx, cy, cz = ax + t * abx, ay + t * aby, az + t * abz
+        local dx, dy, dz = px - cx, py - cy, pz - cz
+        bestDist = dx * dx + dy * dy + dz * dz
+        bestDistAlong = nav.cumDist[i] + t * segDist3D(ax, ay, az, bx, by, bz)
+        nav.idx = i
     end
 
     nav.crossTrack = math.sqrt(bestDist)
@@ -1742,7 +1772,25 @@ local function computeVirtualCorner(kC, z, progress)
     local Px, Py = px + as*nAx, py + as*nAy
     local Qx, Qy = px + es*nEx, py + es*nEy
     local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
-    return Px + t*dAx, Py + t*dAy
+    local Vx, Vy = Px + t*dAx, Py + t*dAy
+    if nav.laneFillet <= 0 then return Vx, Vy end
+    -- Fillet: round the sharp L with an arc of radius r tangent to both lane lines. Pull the
+    -- aim point from the vertex V toward the corner interior along the bisector by the arc
+    -- sagitta s = r*(1/sin(phi/2) - 1), where phi is the angle between the reversed approach
+    -- ray (-dA) and the exit ray (dE). r = laneFilletScale * min(approach arm, exit arm).
+    local bisx, bisy = dEx - dAx, dEy - dAy
+    local bL = math.sqrt(bisx*bisx + bisy*bisy)
+    if bL < 1e-6 then return Vx, Vy end
+    bisx, bisy = bisx/bL, bisy/bL
+    local cosphi = (-dAx)*dEx + (-dAy)*dEy
+    local phi = math.acos(math.max(-1, math.min(1, cosphi)))
+    local sinHalf = math.sin(phi * 0.5)
+    if sinHalf < 1e-3 then return Vx, Vy end   -- near U-turn: no fillet
+    local armA = math.sqrt((a1.x-a0.x)*(a1.x-a0.x) + (a1.y-a0.y)*(a1.y-a0.y))
+    local armE = math.sqrt((e1.x-e0.x)*(e1.x-e0.x) + (e1.y-e0.y)*(e1.y-e0.y))
+    local r = nav.laneFilletScale * math.min(armA, armE)
+    local s = r * (1/sinHalf - 1)
+    return Vx + s*bisx, Vy + s*bisy
 end
 
 -- Disengage navigation and release the servo (arrival or lost route).
@@ -1943,7 +1991,7 @@ function M.setRoute(path)
     -- Acquire the true nearest point immediately (the car is not necessarily at the
     -- route start -- e.g. a respawn moved it elsewhere on the map).
     local pos = obj:getPosition()
-    nearestOnRoute(pos.x, pos.y, pos.z, true)
+    nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
     return string.format('route set: %d points, %.0f m total, nearest at %.0f m (crossTrack %.1f m)',
         #route, nav.routeLen, nav.progress or 0, nav.crossTrack or 0)
 end

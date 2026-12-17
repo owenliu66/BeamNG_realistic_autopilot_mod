@@ -78,17 +78,18 @@ local function serializeRoute(path)
     local parts = {}
     for i = 1, #path do
         local p = path[i]
-        local x, y
+        local x, y, z
         if p.pos then
             -- Navigation graph node format
-            x, y = p.pos.x, p.pos.y
+            x, y, z = p.pos.x, p.pos.y, p.pos.z
         elseif type(p) == 'table' or type(p) == 'cdata' then
             -- Direct vec3 format
-            x, y = p.x, p.y
+            x, y, z = p.x, p.y, p.z
         else
             return nil  -- unexpected format
         end
-        parts[i] = string.format('{x=%.3f,y=%.3f}', x, y)
+        -- z kept so the vehicle tracker can disambiguate vertical self-crossings (ramps/bridges)
+        parts[i] = string.format('{x=%.3f,y=%.3f,z=%.3f}', x, y, z or 0)
     end
     return '{' .. table.concat(parts, ',') .. '}'
 end
@@ -97,11 +98,11 @@ local function routeHash(path)
     -- Quick hash: count + first/last point coords
     if not path or #path == 0 then return nil end
     local first, last = path[1], path[#path]
-    local fx, fy, lx, ly
-    if first.pos then fx, fy = first.pos.x, first.pos.y else fx, fy = first.x, first.y end
-    if last.pos  then lx, ly = last.pos.x, last.pos.y  else lx, ly = last.x, last.y  end
-    return string.format('%d:%.1f,%.1f:%.1f,%.1f',
-        #path, fx, fy, lx, ly)
+    local fx, fy, fz, lx, ly, lz
+    if first.pos then fx, fy, fz = first.pos.x, first.pos.y, first.pos.z else fx, fy, fz = first.x, first.y, first.z end
+    if last.pos  then lx, ly, lz = last.pos.x, last.pos.y, last.pos.z  else lx, ly, lz = last.x, last.y, last.z  end
+    return string.format('%d:%.1f,%.1f,%.1f:%.1f,%.1f,%.1f',
+        #path, fx, fy, fz or 0, lx, ly, lz or 0)
 end
 
 function M.pushRoute()

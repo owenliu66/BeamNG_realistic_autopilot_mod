@@ -1398,22 +1398,34 @@ local function segDist2D(ax, ay, bx, by)
     return math.sqrt(dx * dx + dy * dy)
 end
 
--- Compute cumulative distances for the route polyline
+-- 3D segment length. Used for cumulative route distance and nearest-point tracking so a
+-- route that crosses itself in 2D (corkscrew ramp / bridge / multi-level) is separated by
+-- HEIGHT. With a 2D metric a loop directly above/below the car is "nearest" and the car
+-- skips the spiral and cuts straight across -- the exact bug this fixes.
+local function segDist3D(ax, ay, az, bx, by, bz)
+    local dx, dy, dz = bx - ax, by - ay, bz - az
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
+-- Compute cumulative distances for the route polyline (3D arc length)
 local function buildCumDist(route)
     local cum = {0}
     for i = 2, #route do
-        cum[i] = cum[i-1] + segDist2D(route[i-1].x, route[i-1].y, route[i].x, route[i].y)
+        cum[i] = cum[i-1] + segDist3D(route[i-1].x, route[i-1].y, route[i-1].z or 0,
+                                      route[i].x,     route[i].y,     route[i].z or 0)
     end
     return cum, cum[#route]
 end
 
--- Find the nearest point on the route to (px, py).
+-- Find the nearest point on the route to (px, py, pz), using 3D distance so vertically
+-- separated self-crossings (ramps/bridges) are NOT mistaken for the current position.
 -- If fullScan is true, search every segment (used to acquire/re-acquire lock).
 -- Otherwise search a forward window around nav.idx (cheap tracking).
 -- Returns the distance along the route to the nearest point.
-local function nearestOnRoute(px, py, fullScan)
+local function nearestOnRoute(px, py, pz, fullScan)
     local route = nav.route
     if not route or #route < 2 then return 0 end
+    pz = pz or 0
 
     local bestDist = math.huge
     local bestDistAlong = 0
@@ -1428,27 +1440,28 @@ local function nearestOnRoute(px, py, fullScan)
     end
 
     for i = startIdx, endIdx do
-        local ax, ay = route[i].x, route[i].y
-        local bx, by = route[i+1].x, route[i+1].y
-        local abx, aby = bx - ax, by - ay
-        local apx, apy = px - ax, py - ay
-        local abLen2 = abx * abx + aby * aby
+        local ax, ay, az = route[i].x, route[i].y, route[i].z or 0
+        local bx, by, bz = route[i+1].x, route[i+1].y, route[i+1].z or 0
+        local abx, aby, abz = bx - ax, by - ay, bz - az
+        local apx, apy, apz = px - ax, py - ay, pz - az
+        local abLen2 = abx * abx + aby * aby + abz * abz
 
         local t = 0
         if abLen2 > 0 then
-            t = (apx * abx + apy * aby) / abLen2
+            t = (apx * abx + apy * aby + apz * abz) / abLen2
             t = math.max(0, math.min(1, t))
         end
 
         local closestX = ax + t * abx
         local closestY = ay + t * aby
-        local dx, dy = px - closestX, py - closestY
-        local dist = dx * dx + dy * dy
+        local closestZ = az + t * abz
+        local dx, dy, dz = px - closestX, py - closestY, pz - closestZ
+        local dist = dx * dx + dy * dy + dz * dz   -- 3D: height separates self-crossings
 
         if dist < bestDist then
             bestDist = dist
             nav.idx = i
-            bestDistAlong = nav.cumDist[i] + t * segDist2D(ax, ay, bx, by)
+            bestDistAlong = nav.cumDist[i] + t * segDist3D(ax, ay, az, bx, by, bz)
         end
     end
 
@@ -1520,7 +1533,7 @@ navStep = function(sdt)
     -- Find nearest point on route. Re-acquire with a full scan if we've lost the
     -- route (large cross-track, e.g. after a respawn relocated the car off-route).
     local fullScan = (nav.crossTrack > nav.reacquireDist)
-    local progress = nearestOnRoute(pos.x, pos.y, fullScan)
+    local progress = nearestOnRoute(pos.x, pos.y, pos.z, fullScan)
     nav.progress = progress
 
     -- Arrival: within arriveRadius of the final route point -> release the servo.
@@ -1585,10 +1598,10 @@ function M.setRoute(path)
         nav.route, nav.routeLen, nav.cumDist = nil, 0, nil
         return 'route cleared (need >= 2 points)'
     end
-    -- Normalize to {x, y}
+    -- Normalize to {x, y, z} (z kept for 3D self-crossing disambiguation)
     local route = {}
     for i = 1, #path do
-        route[i] = {x = path[i].x, y = path[i].y}
+        route[i] = {x = path[i].x, y = path[i].y, z = path[i].z or 0}
     end
     nav.route = route
     nav.cumDist, nav.routeLen = buildCumDist(route)
@@ -1596,7 +1609,7 @@ function M.setRoute(path)
     -- Acquire the true nearest point immediately (the car is not necessarily at the
     -- route start -- e.g. a respawn moved it elsewhere on the map).
     local pos = obj:getPosition()
-    nearestOnRoute(pos.x, pos.y, true)
+    nearestOnRoute(pos.x, pos.y, pos.z, true)
     return string.format('route set: %d points, %.0f m total, nearest at %.0f m (crossTrack %.1f m)',
         #route, nav.routeLen, nav.progress or 0, nav.crossTrack or 0)
 end
@@ -1608,7 +1621,7 @@ function M.navigate(on)
         end
         -- Re-acquire the nearest point in case the car moved since the route was set.
         local pos = obj:getPosition()
-        nearestOnRoute(pos.x, pos.y, true)
+        nearestOnRoute(pos.x, pos.y, pos.z, true)
         nav.active = true
         S.armed = true
         S.gen = nil  -- stop any test track

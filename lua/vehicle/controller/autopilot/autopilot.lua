@@ -43,12 +43,12 @@ local M = {}
 -- ---------------------------------------------------------------------------
 --  configuration (jbeam-overridable: put these in the controller section row)
 -- ---------------------------------------------------------------------------
--- DEFAULTS BAKED IN 2026-12-16 (session 6b) from the at-speed ±0.20 sweep (HANDOVER.md §5.10c):
+-- DEFAULTS BAKED IN 2026-12-16 (session 6b) from the at-speed ï¿½0.20 sweep (HANDOVER.md ï¿½5.10c):
 --   kp 50, kd 8, ki 10, intMax 8, ffbCancel 1, forceMax 10, slewMax 60, posFilterHz 20
--- Measured on BeamNG 0.41 / ETK 844 / Logitech G29 / map smallgrid, 60 km/h, ±0.20 norm
+-- Measured on BeamNG 0.41 / ETK 844 / Logitech G29 / map smallgrid, 60 km/h, ï¿½0.20 norm
 -- square wave at 0.2 Hz, 24-34 edges per set: settle 1.10[1.24] s, ssErr 0.0019 norm,
 -- asymmetry 0.0008 (eliminated), IAE 0.317, 7.7% saturation at step edges.
--- Supersedes the §5.8 parked winner (kp45 kd8 ki0 intMax3) which was sluggish at speed
+-- Supersedes the ï¿½5.8 parked winner (kp45 kd8 ki0 intMax3) which was sluggish at speed
 -- (settle 2.41s, ssErr 0.011, 4.6% asymmetry). The at-speed set is the correct default
 -- because the autopilot's primary use case is driving, not parking.
 -- These are the FILE defaults. The tuning-menu sliders (the part jbeam's `variables`
@@ -755,6 +755,11 @@ end
 --  the FFB output to the wheel driver is throttled to 200 Hz wall clock, so
 --  running the derivative path faster than that only adds aliasing)
 -- ---------------------------------------------------------------------------
+
+-- Forward declarations for navigation (defined at end of file)
+local nav
+local navStep
+
 local function servoStep(dt)
     local w = S.wheel
     -- frame time, sampled at the servo rate (2 kHz here would be pure waste)
@@ -883,6 +888,12 @@ local function servoStep(dt)
     end
     S.blocked = nil
 
+    -- Navigation: update S.ref from heading error before the PID step. If navStep
+    -- disengages (arrived / route lost) it disarms and we stop without torque.
+    if nav.active then
+        if not navStep(dt) then return end
+    end
+
     local e  = S.ref - w
     local ed = S.refRate - S.wheelRate
     if math.abs(e) < cfg.deadband then e = 0 end
@@ -934,6 +945,16 @@ local function updateImpl(dt)
             syncTuningSafe()
             tapMaintain()
         end
+    end
+
+    -- Navigation route poll: the GE extension's own update() is not reliably
+    -- dispatched for a mod loaded mid-session, so the vehicle's proven 2 kHz loop
+    -- drives it. Once per second, ask the GE to push the current navigation route
+    -- if it changed (new destination set in-game). The GE side queues setRoute back.
+    S.navAcc = (S.navAcc or 0) + dt
+    if S.navAcc >= 1.0 then
+        S.navAcc = 0
+        pcall(function() obj:queueGameEngineLua('autopilotNav.requestRoute()') end)
     end
 
     -- filter the POSITION first, then differentiate it. Differentiating the raw
@@ -1267,6 +1288,8 @@ local function resetImpl()
     -- tapMaintain against the (possibly new) hydros module
     S.tapInstalled = nil
     S.tapSum, S.tapN, S.tapDispl, S.tapTerm = 0, 0, 0, 0
+    -- navigation: disengage on respawn (route is per-level, not per-vehicle)
+    if nav then nav.active = false end
     release()
 end
 M.reset = guarded('reset', resetImpl)
@@ -1289,6 +1312,341 @@ function M.destroy()   -- not called by the engine; kept for manual teardown
     tapUninstall()
     release()
     _G.autopilotCtl = nil
+end
+
+-- ---------------------------------------------------------------------------
+--  NAVIGATION (M5+M6 MVP): heading-error P controller with fixed look-ahead
+--
+--  Receives a route (array of {x,y} world points) from the GE side, finds the
+--  look-ahead point a fixed distance ahead of the vehicle along the route,
+--  computes heading error, and commands a steering reference via the existing
+--  PID servo.
+--
+--  Control law:
+--      headingError = normalizeAngle(carHeading - targetHeading)
+--      S.ref = clamp(Kp_steer * headingError, -maxRef, maxRef)
+--
+--  The existing servo (kp/kd/ki/ffbCancel) then converts S.ref into wheel torque.
+--  Kp_steer maps heading error (radians) to normalized lock units (Â±1 = Â±lock/2).
+--
+--  Console:
+--      autopilotCtl.setRoute({{x1,y1},{x2,y2},...})  -- push route
+--      autopilotCtl.navigate(true|false)             -- engage/disengage
+--      autopilotCtl.navStatus()                      -- debug info
+-- ---------------------------------------------------------------------------
+
+nav = {
+    active     = false,
+    route      = nil,     -- array of {x, y} waypoints
+    routeLen   = 0,       -- total polyline length
+    cumDist    = nil,     -- cumulative distance at each vertex
+    idx        = 1,       -- nearest segment index (monotone forward tracking)
+    lookaheadBase = 5.0,  -- fixed offset, meters
+    lookaheadGain = 1.0,  -- gain: +1 m per (m/s) of speed
+    kpSteer    = 1.0,     -- normalized lock units per radian heading error
+    maxRef     = 0.5,     -- clamp on S.ref (half lock max)
+    -- Sign mapping heading error -> steering reference. err = carHeading - targetHeading
+    -- (clockwise-positive). To reduce a positive err the car must turn LEFT (decrease
+    -- heading). Empirically (BeamNG 0.41 ETK): a POSITIVE S.ref drives the wheel to a
+    -- NEGATIVE steering_deg = RIGHT steer. So LEFT = negative ref => steerSign = -1.
+    -- With +1 the loop is POSITIVE feedback (the car sways/diverges); -1 is negative
+    -- feedback (it converges). Verified live 2026-12-16.
+    steerSign  = -1,
+    -- Arrival / loss behavior: release the servo when the destination is reached or
+    -- the route becomes unusable.
+    arriveRadius   = 8.0,    -- release within this distance of the final point (m)
+    lostCrossTrack = 150.0,  -- give up if the nearest route point stays farther (m)
+    -- Low-pass filter on the steering reference (the lock value), so look-ahead
+    -- jumps, sharp corners and route changes ramp the wheel instead of slamming it.
+    refFilterHz    = 2.0,    -- first-order corner (Hz); 0 disables the filter
+    refFiltered    = 0,      -- filtered reference state
+    disarmReason   = nil,    -- set when nav auto-disengages ('arrived' / 'lost...')
+    -- debug
+    targetX    = 0,
+    targetY    = 0,
+    heading    = 0,
+    targetHeading = 0,
+    headingError = 0,
+    distToTarget = 0,
+    progress   = 0,       -- distance along route to nearest point
+    lookahead  = 5.0,     -- effective lookahead (computed each step)
+    speed      = 0,       -- current speed (m/s)
+    crossTrack = 0,       -- perpendicular distance to the route (m)
+    reacquireDist = 40.0, -- if crossTrack exceeds this, full-scan to re-acquire
+}
+
+local function normalizeAngle(a)
+    while a > math.pi do a = a - 2 * math.pi end
+    while a < -math.pi do a = a + 2 * math.pi end
+    return a
+end
+
+local function segDist2D(ax, ay, bx, by)
+    local dx, dy = bx - ax, by - ay
+    return math.sqrt(dx * dx + dy * dy)
+end
+
+-- Compute cumulative distances for the route polyline
+local function buildCumDist(route)
+    local cum = {0}
+    for i = 2, #route do
+        cum[i] = cum[i-1] + segDist2D(route[i-1].x, route[i-1].y, route[i].x, route[i].y)
+    end
+    return cum, cum[#route]
+end
+
+-- Find the nearest point on the route to (px, py).
+-- If fullScan is true, search every segment (used to acquire/re-acquire lock).
+-- Otherwise search a forward window around nav.idx (cheap tracking).
+-- Returns the distance along the route to the nearest point.
+local function nearestOnRoute(px, py, fullScan)
+    local route = nav.route
+    if not route or #route < 2 then return 0 end
+
+    local bestDist = math.huge
+    local bestDistAlong = 0
+
+    local startIdx, endIdx
+    if fullScan then
+        startIdx, endIdx = 1, #route - 1
+    else
+        -- Search from current index forward (with a small backward window for overshoot)
+        startIdx = math.max(1, nav.idx - 2)
+        endIdx = math.min(#route - 1, nav.idx + 20)
+    end
+
+    for i = startIdx, endIdx do
+        local ax, ay = route[i].x, route[i].y
+        local bx, by = route[i+1].x, route[i+1].y
+        local abx, aby = bx - ax, by - ay
+        local apx, apy = px - ax, py - ay
+        local abLen2 = abx * abx + aby * aby
+
+        local t = 0
+        if abLen2 > 0 then
+            t = (apx * abx + apy * aby) / abLen2
+            t = math.max(0, math.min(1, t))
+        end
+
+        local closestX = ax + t * abx
+        local closestY = ay + t * aby
+        local dx, dy = px - closestX, py - closestY
+        local dist = dx * dx + dy * dy
+
+        if dist < bestDist then
+            bestDist = dist
+            nav.idx = i
+            bestDistAlong = nav.cumDist[i] + t * segDist2D(ax, ay, bx, by)
+        end
+    end
+
+    nav.crossTrack = math.sqrt(bestDist)
+    return bestDistAlong
+end
+
+-- Find the look-ahead point: advance `la` meters along the route from `startDist`.
+-- Returns (x, y) of the look-ahead point.
+local function lookAheadPoint(startDist, la)
+    local route = nav.route
+    local targetDist = startDist + la
+    if targetDist >= nav.routeLen then
+        -- Past the end: aim at the last point
+        local last = route[#route]
+        return last.x, last.y
+    end
+
+    -- Find the segment containing targetDist
+    for i = 1, #route - 1 do
+        if nav.cumDist[i+1] >= targetDist then
+            local segLen = nav.cumDist[i+1] - nav.cumDist[i]
+            local t = (segLen > 0) and (targetDist - nav.cumDist[i]) / segLen or 0
+            local ax, ay = route[i].x, route[i].y
+            local bx, by = route[i+1].x, route[i+1].y
+            return ax + t * (bx - ax), ay + t * (by - ay)
+        end
+    end
+
+    -- Fallback: last point
+    local last = route[#route]
+    return last.x, last.y
+end
+
+-- Disengage navigation and release the servo (arrival or lost route).
+local function navDisarm(reason)
+    nav.active = false
+    nav.disarmReason = reason
+    S.armed = false
+    S.gen = nil
+    release()
+end
+
+-- Navigation step: called from servoStep (at the servo rate) when nav is active.
+-- Computes the heading-error reference, low-pass filters it, and sets S.ref.
+-- Returns true to continue servoing, or false if it disengaged (arrived / lost).
+navStep = function(sdt)
+    -- Route gone (cleared by the GE after the destination was removed): disarm.
+    if not nav.route or nav.routeLen < 1 then
+        navDisarm('lost: no route')
+        return false
+    end
+
+    -- Vehicle position, heading, and speed
+    local pos = obj:getPosition()
+    -- TRUE heading from the forward vector. obj:getDirection() is 180 deg off
+    -- (it returns atan2(-fv.x, -fv.y)), so it must NOT be used here. We use the
+    -- same atan2(east, north) convention as the target heading below.
+    local fv = obj:getForwardVector()
+    local carHeading = math.atan2(fv.x, fv.y)
+    local vel = obj:getVelocity()
+    local speed = math.sqrt(vel.x * vel.x + vel.y * vel.y)
+    nav.speed = speed
+
+    -- Speed-dependent look-ahead: base + gain * speed
+    local la = nav.lookaheadBase + nav.lookaheadGain * speed
+    nav.lookahead = la
+
+    -- Find nearest point on route. Re-acquire with a full scan if we've lost the
+    -- route (large cross-track, e.g. after a respawn relocated the car off-route).
+    local fullScan = (nav.crossTrack > nav.reacquireDist)
+    local progress = nearestOnRoute(pos.x, pos.y, fullScan)
+    nav.progress = progress
+
+    -- Arrival: within arriveRadius of the final route point -> release the servo.
+    local last = nav.route[#nav.route]
+    local fdx, fdy = pos.x - last.x, pos.y - last.y
+    nav.distToTarget = math.sqrt(fdx * fdx + fdy * fdy)  -- distance to destination
+    if nav.distToTarget <= nav.arriveRadius then
+        navDisarm('arrived')
+        return false
+    end
+
+    -- Lost: even after re-acquire the route is unusably far away -> give up.
+    if nav.crossTrack > nav.lostCrossTrack then
+        navDisarm('lost: cross-track ' .. string.format('%.0f', nav.crossTrack) .. ' m')
+        return false
+    end
+
+    -- Look-ahead target point
+    if progress >= nav.routeLen - la then
+        nav.targetX, nav.targetY = last.x, last.y   -- near the end: aim at the end
+    else
+        nav.targetX, nav.targetY = lookAheadPoint(progress, la)
+    end
+
+    -- Heading to target (atan2(east, north) = clockwise from +Y)
+    local dx = nav.targetX - pos.x
+    local dy = nav.targetY - pos.y
+    nav.targetHeading = math.atan2(dx, dy)
+
+    -- Heading error
+    nav.headingError = normalizeAngle(carHeading - nav.targetHeading)
+    nav.heading = carHeading
+
+    -- P controller: heading error -> normalized lock reference (sign-corrected so
+    -- the loop is negative feedback; see nav.steerSign).
+    local ref = nav.steerSign * nav.kpSteer * nav.headingError
+    ref = clamp(ref, -nav.maxRef, nav.maxRef)
+
+    -- Low-pass filter the reference so look-ahead jumps / sharp corners / route
+    -- changes ramp the wheel instead of slamming it. First-order, corner refFilterHz.
+    local fc = nav.refFilterHz
+    if fc and fc > 0 and sdt and sdt > 0 then
+        local a = 1 - math.exp(-sdt * 2 * math.pi * fc)
+        nav.refFiltered = nav.refFiltered + a * (ref - nav.refFiltered)
+        S.ref = nav.refFiltered
+    else
+        nav.refFiltered = ref
+        S.ref = ref
+    end
+    S.refRate = 0
+
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+--  Navigation public API
+-- ---------------------------------------------------------------------------
+
+function M.setRoute(path)
+    -- path: array of {x, y} or {x, y, z} tables
+    if type(path) ~= 'table' or #path < 2 then
+        nav.route, nav.routeLen, nav.cumDist = nil, 0, nil
+        return 'route cleared (need >= 2 points)'
+    end
+    -- Normalize to {x, y}
+    local route = {}
+    for i = 1, #path do
+        route[i] = {x = path[i].x, y = path[i].y}
+    end
+    nav.route = route
+    nav.cumDist, nav.routeLen = buildCumDist(route)
+    nav.idx = 1
+    -- Acquire the true nearest point immediately (the car is not necessarily at the
+    -- route start -- e.g. a respawn moved it elsewhere on the map).
+    local pos = obj:getPosition()
+    nearestOnRoute(pos.x, pos.y, true)
+    return string.format('route set: %d points, %.0f m total, nearest at %.0f m (crossTrack %.1f m)',
+        #route, nav.routeLen, nav.progress or 0, nav.crossTrack or 0)
+end
+
+function M.navigate(on)
+    if on then
+        if not nav.route or nav.routeLen < 1 then
+            return 'ERROR: no route set'
+        end
+        -- Re-acquire the nearest point in case the car moved since the route was set.
+        local pos = obj:getPosition()
+        nearestOnRoute(pos.x, pos.y, true)
+        nav.active = true
+        S.armed = true
+        S.gen = nil  -- stop any test track
+        nav.disarmReason = nil
+        nav.refFiltered = S.wheel   -- bumpless: reference starts at the current wheel
+        return string.format('navigation engaged (nearest at %.0f m, crossTrack %.1f m)',
+            nav.progress or 0, nav.crossTrack or 0)
+    else
+        nav.active = false
+        return 'navigation disengaged'
+    end
+end
+
+function M.navStatus()
+    return {
+        active = nav.active,
+        routePoints = nav.route and #nav.route or 0,
+        routeLen = nav.routeLen,
+        progress = nav.progress,
+        idx = nav.idx,
+        crossTrack = nav.crossTrack,
+        lookahead = nav.lookahead,
+        lookaheadBase = nav.lookaheadBase,
+        lookaheadGain = nav.lookaheadGain,
+        speed = nav.speed,
+        kpSteer = nav.kpSteer,
+        maxRef = nav.maxRef,
+        steerSign = nav.steerSign,
+        refFilterHz = nav.refFilterHz,
+        arriveRadius = nav.arriveRadius,
+        disarmReason = nav.disarmReason,
+        heading = nav.heading,
+        targetHeading = nav.targetHeading,
+        headingError = nav.headingError,
+        targetX = nav.targetX,
+        targetY = nav.targetY,
+        distToTarget = nav.distToTarget,
+        ref = S.ref,
+    }
+end
+
+function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, arriveRadius)
+    if kpSteer then nav.kpSteer = kpSteer end
+    if lookaheadBase then nav.lookaheadBase = lookaheadBase end
+    if lookaheadGain then nav.lookaheadGain = lookaheadGain end
+    if maxRef then nav.maxRef = maxRef end
+    if refFilterHz then nav.refFilterHz = refFilterHz end
+    if arriveRadius then nav.arriveRadius = arriveRadius end
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius)
 end
 
 return M

@@ -3,9 +3,11 @@
 --
 --  Thin game-engine side of the autopilot mod. The actuator lives in the
 --  vehicle VM as a controller (lua/vehicle/controller/autopilot/autopilot.lua);
---  this side only provides the cross-VM helpers we will need for destination
---  selection and telemetry, and keeps a cached mirror of the controller's
---  metrics so the UI / external tools can read them without a round trip.
+--  this side provides:
+--    - cross-VM helpers (run commands in the vehicle VM)
+--    - navigation route pushing: detects when the game's navigation route changes
+--      and pushes the path to the vehicle VM's autopilot controller
+--    - metrics mirror for external tools
 --
 --  Path A does not touch the steering input at all, so nothing here is
 --  required for the car to drive. Safe to leave installed.
@@ -36,6 +38,117 @@ end
 function M.metricsCb(t)
     _G.autopilotMirror = t
     return t
+end
+
+-- ---------------------------------------------------------------------------
+--  NAVIGATION ROUTE PUSHING
+--
+--  The game's navigation system (core_groundMarkers) stores the planned route
+--  in routePlanner.path. When the user sets a destination via the in-game UI,
+--  this route changes. We detect the change and push the path to the vehicle
+--  VM's autopilot controller.
+--
+--  Poll interval: 1 second (route changes are infrequent).
+-- ---------------------------------------------------------------------------
+
+local lastRouteHash = nil
+local routePollAcc = 0
+local ROUTE_POLL_HZ = 1
+
+local function serializeRoute(path)
+    -- Build a Lua table literal string for the vehicle VM
+    -- Format: {x=..., y=...}, {x=..., y=...}, ...
+    -- Path points from core_groundMarkers.routePlanner.path have format:
+    --   {distToTarget=number, pos=vec3(x,y,z), linkCount=number}
+    local parts = {}
+    for i = 1, #path do
+        local p = path[i]
+        local x, y
+        if p.pos then
+            -- Navigation graph node format
+            x, y = p.pos.x, p.pos.y
+        elseif type(p) == 'table' or type(p) == 'cdata' then
+            -- Direct vec3 format
+            x, y = p.x, p.y
+        else
+            return nil  -- unexpected format
+        end
+        parts[i] = string.format('{x=%.3f,y=%.3f}', x, y)
+    end
+    return '{' .. table.concat(parts, ',') .. '}'
+end
+
+local function routeHash(path)
+    -- Quick hash: count + first/last point coords
+    if not path or #path == 0 then return nil end
+    local first, last = path[1], path[#path]
+    local fx, fy, lx, ly
+    if first.pos then fx, fy = first.pos.x, first.pos.y else fx, fy = first.x, first.y end
+    if last.pos  then lx, ly = last.pos.x, last.pos.y  else lx, ly = last.x, last.y  end
+    return string.format('%d:%.1f,%.1f:%.1f,%.1f',
+        #path, fx, fy, lx, ly)
+end
+
+function M.pushRoute()
+    -- Manually push the current route to the vehicle VM
+    local rplan = core_groundMarkers and core_groundMarkers.routePlanner
+    if not rplan or not rplan.path or #rplan.path < 2 then
+        return 'no route available'
+    end
+
+    local serialized = serializeRoute(rplan.path)
+    if not serialized then
+        return 'route serialization failed'
+    end
+
+    local cmd = 'autopilotCtl.setRoute(' .. serialized .. ')'
+    local result = M.ve(cmd)
+    return result .. ' (' .. #rplan.path .. ' points, ' .. string.format('%.0f', rplan.distance or 0) .. ' m)'
+end
+
+function M.pushRouteAndNavigate()
+    -- Push route AND engage navigation in one call
+    local rplan = core_groundMarkers and core_groundMarkers.routePlanner
+    if not rplan or not rplan.path or #rplan.path < 2 then
+        return 'no route available'
+    end
+
+    local serialized = serializeRoute(rplan.path)
+    if not serialized then
+        return 'route serialization failed'
+    end
+
+    local cmd = 'autopilotCtl.setRoute(' .. serialized .. '); autopilotCtl.navigate(true)'
+    local result = M.ve(cmd)
+    return result .. ' (' .. #rplan.path .. ' points, ' .. string.format('%.0f', rplan.distance or 0) .. ' m)'
+end
+
+-- Auto-detect route changes (called from updateGFX or a timer)
+function M.update(dt)
+    if not dt then return end
+    routePollAcc = routePollAcc + dt
+    if routePollAcc < 1 / ROUTE_POLL_HZ then return end
+    routePollAcc = 0
+
+    local rplan = core_groundMarkers and core_groundMarkers.routePlanner
+    if not rplan or not rplan.path or #rplan.path < 2 then
+        if lastRouteHash then
+            lastRouteHash = nil
+            -- Route was removed; clear it in the vehicle VM
+            M.ve('autopilotCtl.setRoute(nil)')
+        end
+        return
+    end
+
+    local h = routeHash(rplan.path)
+    if h ~= lastRouteHash then
+        lastRouteHash = h
+        -- Route changed; push it
+        local serialized = serializeRoute(rplan.path)
+        if serialized then
+            M.ve('autopilotCtl.setRoute(' .. serialized .. ')')
+        end
+    end
 end
 
 function M.shutdown()

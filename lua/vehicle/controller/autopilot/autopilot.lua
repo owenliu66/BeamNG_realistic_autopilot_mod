@@ -1601,6 +1601,7 @@ end
 -- Signed lateral offset (m) toward the geometric-RIGHT normal.
 -- Returns nil when the graph is unavailable (caller keeps the centreline).
 local function computeLaneScalar(pos, dirVec, progress)
+    nav.laneDbg = nil   -- clear stale model so navTrace reflects THIS call
     local md = mapmgr and mapmgr.mapData
     if not md or not md.graph then return nil end
     local ok, n1, n2 = pcall(mapmgr.findBestRoad, pos, dirVec)
@@ -1748,8 +1749,9 @@ navStep = function(sdt)
                 local ax, ay = nav.route[laSeg].x, nav.route[laSeg].y
                 local bx, by = nav.route[laSeg+1].x, nav.route[laSeg+1].y
                 local L = math.sqrt((bx-ax)*(bx-ax) + (by-ay)*(by-ay))
-                qPos = { x = laX, y = laY, z = pos.z }
-                if L > 0 then qDir = { x = (bx-ax)/L, y = (by-ay)/L, z = 0 }
+                -- findBestRoad needs a real vec3 (it calls :xnormOnLine etc.), not a plain table.
+                qPos = vec3(laX, laY, pos.z)
+                if L > 0 then qDir = vec3((bx-ax)/L, (by-ay)/L, 0)
                 else qDir = obj:getDirectionVector() end
             else
                 qPos = pos

@@ -120,6 +120,20 @@ function M.status()
     }
 end
 
+-- Path visualizer: the vehicle controller pushes a table of draw segments (each
+-- {x1,y1,z1,x2,y2,z2,r,g,b}) via setVizPath, then calls drawViz() once per render frame.
+-- debugDrawer lines persist only for the frame drawn, so drawViz runs every frame.
+local vizPath = nil
+function M.setVizPath(t) vizPath = t end
+function M.clearViz() vizPath = nil end
+function M.drawViz()
+    if not vizPath then return end
+    for i = 1, #vizPath do
+        local s = vizPath[i]
+        debugDrawer:drawLine(vec3(s[1], s[2], s[3]), vec3(s[4], s[5], s[6]), ColorF(s[7], s[8], s[9], 1.0))
+    end
+end
+
 -- One poll: if the route changed since last time, push it to the vehicle VM.
 -- Returns a status string (also used by the on-demand requestRoute entry point).
 function M.pollOnce()

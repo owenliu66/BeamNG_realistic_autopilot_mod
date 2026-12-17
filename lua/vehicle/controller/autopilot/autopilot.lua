@@ -1431,6 +1431,13 @@ nav = {
     traceOn        = false,
     traceBuf       = nil,
     traceAcc       = 0,
+    -- path visualizer (off by default; toggle via autopilotCtl.viz(true)). Draws the MODIFIED
+    -- nav line (route + lane offset + virtual-corner L) in-game via the GE debugDrawer.
+    vizOn          = false,
+    vizAcc         = 0,      -- last rebuild simTime
+    vizStr         = nil,    -- cached serialized draw-segment table literal
+    vizLen         = 60.0,   -- m of path ahead to draw
+    vizStep        = 4.0,    -- m between lane-path samples
 }
 
 local function normalizeAngle(a)
@@ -1992,6 +1999,141 @@ navStep = function(sdt)
     end
 
     return true
+end
+
+-- ---------------------------------------------------------------------------
+--  PATH VISUALIZER (debug): draws the MODIFIED navigation line (route + lane
+--  offset + virtual-corner L) in-game. Built in the vehicle VM (which has mapmgr /
+--  computeLaneScalar), pushed to the GE extension (autopilotNav) which calls
+--  debugDrawer. Toggle with autopilotCtl.viz(true|false). M.debugDraw is registered
+--  by the controller manager at spawn (cacheAllControllerFunctions) and called every
+--  render frame, so the drawn lines persist across the render.
+-- ---------------------------------------------------------------------------
+
+-- Point on the route at arc-length d (reuses lookAheadPoint with la=0).
+local function routePointAt(d)
+    local x, y, seg = lookAheadPoint(d, 0)
+    local z = (nav.route[seg] and nav.route[seg].z) or 0
+    return x, y, z, seg
+end
+
+-- Lane-offset point and raw centreline point at arc-length d.
+local function lanePointAt(d, z)
+    local cx, cy, cz, seg = routePointAt(d)
+    local a, b = nav.route[seg], nav.route[seg+1]
+    if not a or not b then return cx, cy, cz, cx, cy, cz end
+    local dx, dy = b.x - a.x, b.y - a.y
+    local L = math.sqrt(dx*dx + dy*dy)
+    if L < 1e-6 then return cx, cy, cz, cx, cy, cz end
+    local dirx, diry = dx/L, dy/L
+    local sc = computeLaneScalar(vec3(cx, cy, z), vec3(dirx, diry, 0), d) or 0
+    return cx + sc*diry, cy + sc*(-dirx), cz, cx, cy, cz   -- right normal = (diry,-dirx)
+end
+
+-- Virtual-corner endpoints for the corner at vertex kC: approach-lane point P, corner V,
+-- exit-lane point Q, and isLeft. Mirrors computeVirtualCorner but returns the pieces.
+local function vizCorner(kC, z, progress)
+    local route = nav.route
+    if not kC or kC < 2 or kC >= #route then return nil end
+    local kEnd = kC
+    while kEnd + 2 <= #route do
+        local a, b, c = route[kEnd], route[kEnd+1], route[kEnd+2]
+        local d = normalizeAngle(math.atan2(c.x-b.x, c.y-b.y) - math.atan2(b.x-a.x, b.y-a.y))
+        if math.abs(d) >= nav.laneTurnMinRad * 0.5 then kEnd = kEnd + 1 else break end
+    end
+    if kEnd + 1 > #route then return nil end
+    local a0, a1 = route[kC-1], route[kC]
+    local dAx, dAy = a1.x - a0.x, a1.y - a0.y
+    local L1 = math.sqrt(dAx*dAx + dAy*dAy); if L1 < 1e-6 then return nil end
+    dAx, dAy = dAx/L1, dAy/L1
+    local e0, e1 = route[kEnd], route[kEnd+1]
+    local dEx, dEy = e1.x - e0.x, e1.y - e0.y
+    local L2 = math.sqrt(dEx*dEx + dEy*dEy); if L2 < 1e-6 then return nil end
+    dEx, dEy = dEx/L2, dEy/L2
+    local den = dAx*dEy - dAy*dEx
+    if math.abs(den) < 0.05 then return nil end
+    local dt = normalizeAngle(math.atan2(dEx, dEy) - math.atan2(dAx, dAy))
+    local isLeft = dt < 0
+    local as = computeLaneScalar(vec3(a1.x, a1.y, z), vec3(dAx, dAy, 0), progress) or 0
+    local es = computeLaneScalar(vec3(e1.x, e1.y, z), vec3(dEx, dEy, 0), progress) or 0
+    local nAx, nAy = dAy, -dAx
+    local nEx, nEy = dEy, -dEx
+    local px, py = route[kC].x, route[kC].y
+    local Px, Py = px + as*nAx, py + as*nAy
+    local Qx, Qy = px + es*nEx, py + es*nEy
+    local t = ((Qx-Px)*dEy - (Qy-Py)*dEx) / den
+    local Vx, Vy = Px + t*dAx, Py + t*dAy
+    return Px,Py, Vx,Vy, Qx,Qy, isLeft
+end
+
+-- Build a Lua-table-literal string of draw segments for the GE to render. Each segment:
+-- {x1,y1,z1,x2,y2,z2,r,g,b}. Colors: gray=route centreline, green=lane-offset path,
+-- yellow=virtual-corner L, red=current look-ahead target (cross + car->target line).
+local function buildVizPath()
+    local pos = obj:getPosition()
+    local z = pos.z
+    local prog = nav.progress or 0
+    local d0 = math.max(0, prog - 5)
+    local d1 = math.min(nav.routeLen, prog + nav.vizLen)
+    local segs = {}
+    local function add(x1,y1,z1,x2,y2,z2,r,g,b)
+        segs[#segs+1] = string.format('{%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f}',
+            x1,y1,z1,x2,y2,z2,r,g,b)
+    end
+    local step = nav.vizStep
+    local pLX,pLY,pLZ, pCX,pCY,pCZ, have = nil,nil,nil,nil,nil,nil,false
+    local d = d0
+    while d <= d1 do
+        local lx, ly, lz, cx, cy, cz = lanePointAt(d, z)
+        if have then
+            add(pCX,pCY,pCZ, cx,cy,cz, 0.5,0.5,0.5)      -- gray route
+            add(pLX,pLY,pLZ, lx,ly,lz, 0.0,1.0,0.0)      -- green lane path
+        end
+        pLX,pLY,pLZ, pCX,pCY,pCZ = lx,ly,lz, cx,cy,cz
+        have = true
+        d = d + step
+    end
+    -- corners ahead: draw the L (yellow) for the ones the controller would use
+    local kC = nextCornerIndex(prog, nav.vizLen)
+    local guard = 0
+    while kC and guard < 8 do
+        local Px,Py,Vx,Vy,Qx,Qy,isLeft = vizCorner(kC, z, prog)
+        if Px and (isLeft or nav.laneVCLeftOnly <= 0) then
+            add(Px,Py,z, Vx,Vy,z, 1.0,1.0,0.0)
+            add(Vx,Vy,z, Qx,Qy,z, 1.0,1.0,0.0)
+        end
+        guard = guard + 1
+        kC = nextCornerIndex(math.max(prog, nav.cumDist[kC] + 1), nav.vizLen)
+    end
+    -- current look-ahead target: red cross + car->target line
+    local tx, ty = nav.targetX, nav.targetY
+    local s = 1.5
+    add(pos.x,pos.y,pos.z, tx,ty,z, 1.0,0.0,0.0)
+    add(tx-s,ty,z, tx+s,ty,z, 1.0,0.0,0.0)
+    add(tx,ty-s,z, tx,ty+s,z, 1.0,0.0,0.0)
+    return '{' .. table.concat(segs, ',') .. '}'
+end
+
+-- Controller render-frame hook (registered by the controller manager at spawn). Rebuilds
+-- the path at ~10 Hz and pushes a draw command to the GE every frame so the lines persist.
+M.debugDraw = function(focusPos)
+    if not nav.vizOn or not nav.route or nav.routeLen < 2 then return end
+    local now = obj:getSimTime()
+    if nav.vizStr == nil or (now - (nav.vizAcc or 0)) >= 0.1 then
+        nav.vizStr = buildVizPath()
+        nav.vizAcc = now
+        obj:queueGameEngineLua('autopilotNav.setVizPath(' .. nav.vizStr .. ')')
+    end
+    obj:queueGameEngineLua('autopilotNav.drawViz()')
+end
+
+function M.viz(on)
+    nav.vizOn = (on == true)
+    if not nav.vizOn then
+        nav.vizStr = nil
+        obj:queueGameEngineLua('autopilotNav.clearViz()')
+    end
+    return 'viz: ' .. (nav.vizOn and 'ON' or 'OFF')
 end
 
 -- ---------------------------------------------------------------------------

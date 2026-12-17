@@ -2105,12 +2105,15 @@ local function buildVizPath()
         guard = guard + 1
         kC = nextCornerIndex(math.max(prog, nav.cumDist[kC] + 1), nav.vizLen)
     end
-    -- current look-ahead target: red cross + car->target line
-    local tx, ty = nav.targetX, nav.targetY
-    local s = 1.5
-    add(pos.x,pos.y,pos.z, tx,ty,z, 1.0,0.0,0.0)
-    add(tx-s,ty,z, tx+s,ty,z, 1.0,0.0,0.0)
-    add(tx,ty-s,z, tx,ty+s,z, 1.0,0.0,0.0)
+    -- current look-ahead target: red cross + car->target line (only while navigating, so an
+    -- idle/stale targetX,Y doesn't draw a line to the origin)
+    if nav.active and nav.targetX then
+        local tx, ty = nav.targetX, nav.targetY
+        local s = 1.5
+        add(pos.x,pos.y,pos.z, tx,ty,z, 1.0,0.0,0.0)
+        add(tx-s,ty,z, tx+s,ty,z, 1.0,0.0,0.0)
+        add(tx,ty-s,z, tx,ty+s,z, 1.0,0.0,0.0)
+    end
     return '{' .. table.concat(segs, ',') .. '}'
 end
 

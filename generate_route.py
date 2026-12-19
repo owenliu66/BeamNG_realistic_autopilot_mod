@@ -121,6 +121,8 @@ def get_node_type(node_id: str) -> node_type:
 
 # Constants
 RIGHT_HAND_DRIVE = False # If True, drivers sit on right side of car and drive on left side of road
+MIN_TURN_ANGLE = 50 # Degrees. Apply chamfering if angle between two route edges is smaller than this
+MIN_TURN_RADIUS = 5 # Chamfer size
 
 # Pointers for progress tracking
 idx_done = 1 # Nodes with seq < idx_done are done processing and locked forever
@@ -246,7 +248,7 @@ while idx_done < working_route_len:
         raise KeyError(f"Invalid node_type {special_node_type}")
 
     # Assign lane offset to each node in the decision window
-    for i in range(idx_done, idx_next):
+    for i in range(idx_done, idx_next+1):
         final_node_coords = np.array([coarse_route[i]['x'], 
                                coarse_route[i]['y'], 
                                coarse_route[i]['z']])
@@ -290,11 +292,42 @@ while idx_done < working_route_len:
     idx_next += 1
     idx_done = idx_next
 
+# Post-processing: chamfer sharp edges
+def chamfer():
+    chamfer_count = 0
+    i = 1
+    while i < len(detailed_route)-1:
+        in_heading = math.atan2(detailed_route[i][1] - detailed_route[i-1][1],
+                                detailed_route[i][0] - detailed_route[i-1][0])
+        out_heading = math.atan2(detailed_route[i+1][1] - detailed_route[i][1],
+                                detailed_route[i+1][0] - detailed_route[i][0])
+        if abs(heading_diff(in_heading, out_heading)) > MIN_TURN_ANGLE / 180 * math.pi:
+            chamfer_count += 1
+            chamfer_size = min(np.linalg.norm(detailed_route[i+1] - detailed_route[i]),
+                               np.linalg.norm(detailed_route[i-1] - detailed_route[i])) / 2
+            chamfer_size = min(chamfer_size, MIN_TURN_RADIUS)
+            intersection = detailed_route.pop(i)
+            detailed_route.insert(i, intersection - chamfer_size *
+                                np.array([np.cos(in_heading), np.sin(in_heading),0]))
+            detailed_route.insert(i+1, intersection + chamfer_size *
+                                np.array([np.cos(out_heading), np.sin(out_heading),0]))
+            i += 1
+        i += 1
+    return chamfer_count
+c = chamfer()
+count = 0
+print(c)
+while c > 0:
+    c = chamfer()
+    print(c)
+    count += 1
+    if count >= 10:
+        break
 
-for node in detailed_route:
-    print(node)
+
+# Save detailed route to file
 with open('detailed_route.csv', 'w', newline='') as f:
     writer = csv.writer(f)
     writer.writerow(['x', 'y', 'z'])
     for node in detailed_route:
-        writer.writerow([node[0], node[1], node[2]])
+        writer.writerow([round(node[0],3), round(node[1],3), round(node[2],3)])

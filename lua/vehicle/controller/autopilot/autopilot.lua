@@ -1437,6 +1437,19 @@ nav = {
                              -- the neighbour vertex) makes them robust to the route being
                              -- re-rooted at the car each second.
     vcCache        = nil,    -- per-corner lane-scalar cache (see buildCorner)
+    -- ---- OFFLINE ROUTE BAKER (port of generate_route.py; see routeBuilder.lua) ----
+    -- Bake the coarse centreline route into a lane-offset + chamfered polyline ONCE
+    -- per destination change, then pure-pursue it. This replaces the fragile per-frame
+    -- lane model (computeLaneScalar + virtual corners) that churned as routePlanner
+    -- re-rooted the path at the car. bakeRoute=1 turns it on; when a bake succeeds
+    -- nav.baked=true and navStep skips the live lane/virtual-corner logic entirely.
+    bakeRoute      = 1,      -- 1 = bake at setRoute, 0 = follow centreline with live lane logic
+    bakeMatchMax   = 0.05,   -- m: keep a coarse point only if its nearest graph node is this close
+    bakeMinTurnAngle = 50,   -- deg: chamfer corners sharper than this
+    bakeMinTurnRadius = 5.0, -- m: chamfer cut-size cap
+    baked          = false,  -- true = nav.route is a baked lane path (live lane logic bypassed)
+    bakeErr        = nil,    -- last bake failure reason (nil = ok / not attempted)
+    coarseRoute    = nil,    -- the raw centreline the bake was built from (for re-bake / debug)
     laneAcc        = 0,      -- scalar recompute timer
     laneScalar     = nil,    -- current signed lateral offset (m; + = geometric right)
     turnSign       = 0,      -- debug: last upcoming-turn sign seen by computeLaneScalar
@@ -1973,7 +1986,9 @@ navStep = function(sdt)
     end
 
     -- Lane keeping: offset the look-ahead target sideways into the correct lane.
-    if nav.laneFollow > 0 then
+    -- Skipped when nav.route is already a BAKED lane path (nav.baked) -- the lane
+    -- offset and corner chamfer are baked in, so navStep just pure-pursues it.
+    if nav.laneFollow > 0 and not nav.baked then
         nav.laneAcc = (nav.laneAcc or 0) + sdt
         if nav.laneAcc >= 1.0 then
             nav.laneAcc = 0
@@ -2209,10 +2224,55 @@ end
 --  Navigation public API
 -- ---------------------------------------------------------------------------
 
+-- routeBuilder module (vehicle VM). Loaded lazily and cached. It is a faithful
+-- port of generate_route.py that reads the LIVE mapmgr graph (no file I/O), and
+-- bakes the coarse centreline into a lane-offset + chamfered polyline. See
+-- routeBuilder.lua for the algorithm and ref/export_README.md for the data model.
+local routeBuilder = nil
+local function loadRouteBuilder()
+    if routeBuilder ~= nil then return routeBuilder end
+    for _, p in ipairs({
+        'mods/unpacked/autopilot_probe/lua/vehicle/controller/autopilot/routeBuilder.lua',
+        'lua/vehicle/controller/autopilot/routeBuilder.lua',
+    }) do
+        local chunk = loadfile(p)
+        if chunk then
+            local ok, mod = pcall(chunk)
+            if ok and type(mod) == 'table' and mod.build then
+                routeBuilder = mod
+                return mod
+            end
+        end
+    end
+    return nil
+end
+
+-- Bake nav.coarseRoute into nav.route (the finished lane path). Sets nav.baked on
+-- success. Returns true on success, false on any failure (nav.route left untouched
+-- so the caller can fall back to the raw centreline + live lane logic).
+local function bakeCurrentRoute()
+    nav.baked = false
+    nav.bakeErr = nil
+    if nav.bakeRoute <= 0 or not nav.coarseRoute then return false end
+    local rb = loadRouteBuilder()
+    if not rb then nav.bakeErr = 'routeBuilder not found'; return false end
+    local ok, det, err = pcall(rb.build, nav.coarseRoute, {
+        matchMax        = nav.bakeMatchMax,
+        minTurnAngleDeg = nav.bakeMinTurnAngle,
+        minTurnRadius   = nav.bakeMinTurnRadius,
+    })
+    if not ok then nav.bakeErr = 'threw: ' .. tostring(det); return false end
+    if not det then nav.bakeErr = tostring(err); return false end
+    nav.route = det
+    nav.baked = true
+    return true
+end
+
 function M.setRoute(path)
     -- path: array of {x, y} or {x, y, z} tables
     if type(path) ~= 'table' or #path < 2 then
         nav.route, nav.routeLen, nav.cumDist = nil, 0, nil
+        nav.coarseRoute, nav.baked, nav.bakeErr = nil, false, nil
         return 'route cleared (need >= 2 points)'
     end
     -- Normalize to {x, y, z} (z kept for 3D self-crossing disambiguation)
@@ -2220,17 +2280,25 @@ function M.setRoute(path)
     for i = 1, #path do
         route[i] = {x = path[i].x, y = path[i].y, z = path[i].z or 0}
     end
-    nav.route = route
-    nav.cumDist, nav.routeLen = buildCumDist(route)
+    nav.coarseRoute = route          -- keep the raw centreline (bake source / debug)
+    nav.routeChanges = (nav.routeChanges or 0) + 1   -- diagnostic: in-game re-route count
+    -- Bake ONCE (setRoute only fires on a genuine destination change -- the GE
+    -- hashes the route on its destination, so routePlanner re-rooting does not
+    -- re-trigger it). On any failure fall back to the raw centreline; nav.baked
+    -- stays false so the live lane logic still runs.
+    local baked = bakeCurrentRoute()
+    if not baked then nav.route = route end
+    nav.cumDist, nav.routeLen = buildCumDist(nav.route)
     nav.idx = 1
     nav.vcCache = nil   -- new route -> drop the per-corner lane-scalar/direction cache
-    nav.routeChanges = (nav.routeChanges or 0) + 1   -- diagnostic: in-game re-route count
     -- Acquire the true nearest point immediately (the car is not necessarily at the
     -- route start -- e.g. a respawn moved it elsewhere on the map).
     local pos = obj:getPosition()
     nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
-    return string.format('route set: %d points, %.0f m total, nearest at %.0f m (crossTrack %.1f m)',
-        #route, nav.routeLen, nav.progress or 0, nav.crossTrack or 0)
+    local how = baked and ('baked from ' .. #route .. ' coarse pts')
+        or ('centreline' .. (nav.bakeErr and (' [' .. nav.bakeErr .. ']') or ''))
+    return string.format('route set: %d pts (%s), %.0f m total, nearest at %.0f m (crossTrack %.1f m)',
+        #nav.route, how, nav.routeLen, nav.progress or 0, nav.crossTrack or 0)
 end
 
 function M.navigate(on)
@@ -2249,8 +2317,20 @@ function M.navigate(on)
         -- Ensure the nav graph (lanes + radii) is loaded so lane keeping can run.
         -- mapmgr.mapData is nil for a player car until requested; this is async and may
         -- take a frame, so the first steps simply follow the centreline until it arrives.
-        if nav.laneFollow > 0 and mapmgr and mapmgr.requestMap then
+        if (nav.laneFollow > 0 or nav.bakeRoute > 0) and mapmgr and mapmgr.requestMap then
             pcall(mapmgr.requestMap)
+        end
+        -- If setRoute ran before mapData was loaded, the bake failed then; retry now
+        -- that the graph is (or is about to be) available. A successful re-bake swaps
+        -- nav.route to the lane path and rebuilds the arc-length tables.
+        if nav.bakeRoute > 0 and not nav.baked and nav.coarseRoute
+            and mapmgr and mapmgr.mapData and mapmgr.mapData.graph then
+            if bakeCurrentRoute() then
+                nav.cumDist, nav.routeLen = buildCumDist(nav.route)
+                nav.idx = 1
+                nav.vcCache = nil
+                nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
+            end
         end
         return string.format('navigation engaged (nearest at %.0f m, crossTrack %.1f m)',
             nav.progress or 0, nav.crossTrack or 0)
@@ -2314,6 +2394,9 @@ function M.navStatus()
         turnSign = nav.turnSign,
         virtCorner = nav.virtCorner,
         routeChanges = nav.routeChanges,
+        baked = nav.baked,
+        bakeErr = nav.bakeErr,
+        coarsePoints = nav.coarseRoute and #nav.coarseRoute or 0,
     }
 end
 
@@ -2340,6 +2423,36 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneCornerArmLen ~= nil then nav.laneCornerArmLen = laneCornerArmLen end
     return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d cornerMin=%.2f armLen=%.1f',
         nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly, nav.laneCornerMinRad, nav.laneCornerArmLen)
+end
+
+-- Bake toggle + on-demand re-bake. navBake(true|false) turns the offline baker on/off
+-- and re-bakes the current coarse route immediately. navBake() with no arg re-bakes
+-- the current route (useful after changing bakeMatchMax / turn-angle knobs live).
+function M.navBake(on)
+    if on ~= nil then nav.bakeRoute = (on and 1 or 0) end
+    if not nav.coarseRoute then return 'no coarse route to bake (bakeRoute='..nav.bakeRoute..')' end
+    if nav.bakeRoute <= 0 then
+        -- turning baking off: revert nav.route to the raw centreline + live lane logic
+        nav.route = nav.coarseRoute
+        nav.baked = false
+        nav.cumDist, nav.routeLen = buildCumDist(nav.route)
+        nav.idx = 1
+        nav.vcCache = nil
+        local pos = obj:getPosition()
+        nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
+        return 'baking OFF (centreline + live lane logic)'
+    end
+    local ok = bakeCurrentRoute()
+    nav.cumDist, nav.routeLen = buildCumDist(nav.route)
+    nav.idx = 1
+    nav.vcCache = nil
+    local pos = obj:getPosition()
+    nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
+    local s = routeBuilder and routeBuilder.stats() or {}
+    return string.format('baking %s: %d pts from %d coarse (junctions %d, laneAdj %d, chamferPasses %d)%s',
+        ok and 'ON' or 'FAILED', #nav.route, #nav.coarseRoute,
+        s.junctions or 0, s.laneAdjs or 0, s.chamferPasses or 0,
+        (not ok and nav.bakeErr) and (' ['..nav.bakeErr..']') or '')
 end
 
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state

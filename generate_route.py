@@ -174,7 +174,7 @@ while idx_done < working_route_len:
     # Index of the next special (non-ROAD) node is now idx_next
     # If the end of route is reached
     if idx_next >= working_route_len - 1:
-        break # deal with this later
+        pass # deal with this later
     # Gather required info about the edge we're driving on
     special_node_id = coarse_route[idx_next]["nodeId"]
     prev_node_id = coarse_route[idx_next-1]["nodeId"]
@@ -213,11 +213,12 @@ while idx_done < working_route_len:
             jx, jy, _ = get_node_coords(special_node_id)
             heading = math.atan2(ey - jy, ex - jx)
             exit_headings.append((heading, edge))
-        exit_headings.sort(key=lambda h: h[0])
+        exit_headings.sort(key=lambda h: heading_diff(h[0], target_heading))
         # Determine which exit the car is going, counting from the left
         idx_target_heading = 0
         for i in range(len(exit_headings)):
-            if abs(target_heading - exit_headings[i][0]):
+            if abs(target_heading - exit_headings[i][0]) < 0.01:
+                print(special_node_id, i)
                 idx_target_heading = i
                 break
         # Decide which lane to drive in
@@ -242,7 +243,10 @@ while idx_done < working_route_len:
         # Here we let the next JUNCTION decide which new lane to pick
         pass
     elif special_node_type == node_type.END:
-        # Dead end, stick to curb side to make U-turn easier
+        # Dead end, stick to curb to make U-turn easier
+        lane_choice = num_legal_lanes - 1
+    elif special_node_type == node_type.ROAD:
+        # End of route, stick to curb
         lane_choice = num_legal_lanes - 1
     else:
         raise KeyError(f"Invalid node_type {special_node_type}")

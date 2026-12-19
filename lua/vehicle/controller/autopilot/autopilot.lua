@@ -759,6 +759,7 @@ end
 -- Forward declarations for navigation (defined at end of file)
 local nav
 local navStep
+local deferredBakeIfNeeded   -- defined near the route-bake helpers; used by updateImpl's 1 Hz poll
 
 local function servoStep(dt)
     local w = S.wheel
@@ -967,6 +968,8 @@ local function updateImpl(dt)
                 'if not autopilotNav then pcall(function() extensions.load("autopilotNav") end) end; '
                 .. 'if autopilotNav and autopilotNav.requestRoute then autopilotNav.requestRoute() end')
         end)
+        -- If the graph loaded after engage, bake the route now (see deferredBakeIfNeeded).
+        deferredBakeIfNeeded()
     end
 
     -- filter the POSITION first, then differentiate it. Differentiating the raw
@@ -1986,9 +1989,13 @@ navStep = function(sdt)
     end
 
     -- Lane keeping: offset the look-ahead target sideways into the correct lane.
-    -- Skipped when nav.route is already a BAKED lane path (nav.baked) -- the lane
-    -- offset and corner chamfer are baked in, so navStep just pure-pursues it.
-    if nav.laneFollow > 0 and not nav.baked then
+    -- This is the OLD per-frame live model (computeLaneScalar + virtual corners). It is
+    -- used ONLY when offline baking is DISABLED (nav.bakeRoute <= 0). When baking is on,
+    -- nav.route is (or will be) the baked lane path and navStep pure-pursues it; we must
+    -- NOT run this live model in the meantime, because it is the known wrong-side-into-
+    -- oncoming path (see HANDOVER sessions 9-10) -- exactly the bug that appears if the
+    -- bake has not loaded mapData yet. While baking is pending we follow the centreline.
+    if nav.laneFollow > 0 and nav.bakeRoute <= 0 and not nav.baked then
         nav.laneAcc = (nav.laneAcc or 0) + sdt
         if nav.laneAcc >= 1.0 then
             nav.laneAcc = 0
@@ -2160,22 +2167,49 @@ local function buildVizPath()
             x1,y1,z1,x2,y2,z2,r,g,b)
     end
     local step = nav.vizStep
-    local pLX,pLY,pLZ, pCX,pCY,pCZ, have = nil,nil,nil,nil,nil,nil,false
-    local d = d0
-    while d <= d1 do
-        local lx, ly, lz, cx, cy, cz = lanePointAt(d, z)
-        if have then
-            add(pCX,pCY,pCZ, cx,cy,cz, 0.0,0.3,1.0)      -- blue route (vanilla reference)
-            add(pLX,pLY,pLZ, lx,ly,lz, 0.0,1.0,0.0)      -- green lane path
+    if nav.baked then
+        -- BAKED mode: green = the baked lane path the car actually follows (nav.route);
+        -- blue = the raw vanilla centreline (nav.coarseRoute) for comparison. Draw both as
+        -- vertex polylines clipped to the window by arc length. (The old computeLaneScalar
+        -- overlay is NOT applied -- it would double-offset the already-baked path.)
+        local function drawPolyline(poly, cum, r, g, b)
+            local have = false
+            local px, py, pz
+            for i = 1, #poly do
+                local di = cum[i]
+                if di >= d0 - step and di <= d1 + step then
+                    if have then add(px, py, pz, poly[i].x, poly[i].y, poly[i].z or 0, r, g, b) end
+                    px, py, pz = poly[i].x, poly[i].y, poly[i].z or 0
+                    have = true
+                end
+            end
         end
-        pLX,pLY,pLZ, pCX,pCY,pCZ = lx,ly,lz, cx,cy,cz
-        have = true
-        d = d + step
+        -- coarse cumulative distance (cheap, ~133 pts, rebuilt per 0.1 s viz refresh)
+        local cc = { [1] = 0 }
+        for i = 2, #nav.coarseRoute do
+            local a, b = nav.coarseRoute[i-1], nav.coarseRoute[i]
+            cc[i] = cc[i-1] + math.sqrt((b.x-a.x)^2 + (b.y-a.y)^2 + ((b.z or 0)-(a.z or 0))^2)
+        end
+        drawPolyline(nav.coarseRoute, cc, 0.0, 0.3, 1.0)   -- blue = vanilla centreline
+        drawPolyline(nav.route, nav.cumDist, 0.0, 1.0, 0.0) -- green = baked lane path
+    else
+        local pLX,pLY,pLZ, pCX,pCY,pCZ, have = nil,nil,nil,nil,nil,nil,false
+        local d = d0
+        while d <= d1 do
+            local lx, ly, lz, cx, cy, cz = lanePointAt(d, z)
+            if have then
+                add(pCX,pCY,pCZ, cx,cy,cz, 0.0,0.3,1.0)      -- blue route (vanilla reference)
+                add(pLX,pLY,pLZ, lx,ly,lz, 0.0,1.0,0.0)      -- green lane path
+            end
+            pLX,pLY,pLZ, pCX,pCY,pCZ = lx,ly,lz, cx,cy,cz
+            have = true
+            d = d + step
+        end
     end
     -- corners ahead: draw the L (yellow) for the ones the controller would actually use.
-    -- buildCorner already applies the merge + total-turn gate + left-only filter, so a run
-    -- that is not a real corner returns nil and is skipped; we advance past the run end.
-    local kC, kEnd = nextCornerIndex(prog, nav.vizLen)
+    -- Only in NON-baked mode: in baked mode the corners are already chamfered into nav.route
+    -- and buildCorner/nextCornerIndex (the live model) would be misleading on it.
+    local kC, kEnd = (not nav.baked) and nextCornerIndex(prog, nav.vizLen) or nil, nil
     local guard = 0
     while kC and guard < 8 do
         local Px,Py,Vx,Vy,Qx,Qy = vizCorner(kC, z, prog)
@@ -2268,6 +2302,35 @@ local function bakeCurrentRoute()
     return true
 end
 
+-- Rebuild the arc-length tables + re-anchor progress after nav.route changed
+-- (bake swap). Keeps nav.idx/progress consistent with the new polyline.
+local function rebuildRouteTablesAndAnchor()
+    nav.cumDist, nav.routeLen = buildCumDist(nav.route)
+    nav.idx = 1
+    nav.vcCache = nil
+    local pos = obj:getPosition()
+    nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
+end
+
+-- Deferred bake: if baking is on but the bake has not run yet (mapData was not loaded
+-- when setRoute/navigate fired), bake it now that the graph is available. Called from
+-- the 1 Hz nav poll so a fresh engage before mapData loads still ends up on the baked
+-- lane path within a second, instead of following the centreline (or worse, the old
+-- wrong-side live lane model, which is gated off while bakeRoute > 0).
+deferredBakeIfNeeded = function()
+    if nav.bakeRoute <= 0 or nav.baked or not nav.coarseRoute then return end
+    -- The graph is built lazily; ask for it (idempotent) so a fresh engage before it
+    -- loaded still ends up baked within a second.
+    if not (mapmgr and mapmgr.mapData and mapmgr.mapData.graph) then
+        if mapmgr and mapmgr.requestMap then pcall(mapmgr.requestMap) end
+        return
+    end
+    if bakeCurrentRoute() then
+        rebuildRouteTablesAndAnchor()
+        log('I', 'autopilot', 'deferred route bake succeeded: ' .. #nav.route .. ' pts')
+    end
+end
+
 function M.setRoute(path)
     -- path: array of {x, y} or {x, y, z} tables
     if type(path) ~= 'table' or #path < 2 then
@@ -2326,10 +2389,7 @@ function M.navigate(on)
         if nav.bakeRoute > 0 and not nav.baked and nav.coarseRoute
             and mapmgr and mapmgr.mapData and mapmgr.mapData.graph then
             if bakeCurrentRoute() then
-                nav.cumDist, nav.routeLen = buildCumDist(nav.route)
-                nav.idx = 1
-                nav.vcCache = nil
-                nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
+                rebuildRouteTablesAndAnchor()
             end
         end
         return string.format('navigation engaged (nearest at %.0f m, crossTrack %.1f m)',

@@ -185,6 +185,7 @@ local function matchRoute(route, matchMax)
     lastStats.matched = #coarse
     lastStats.dropped = dropped
     lastStats.nodes = nNodes
+    lastStats.coarseMatched = coarse   -- debug: {x,y,z,nodeId} in route order
     return coarse
 end
 

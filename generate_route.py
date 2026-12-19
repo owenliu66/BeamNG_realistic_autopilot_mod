@@ -268,30 +268,38 @@ while idx_done < working_route_len:
         tangent_xy = next_node_coords[0:2] - prev_node_coords[0:2]
         normal_xy = np.array([tangent_xy[1], -tangent_xy[0]])
         normal_xy /= np.sqrt(normal_xy[0]**2 + normal_xy[1]**2) # normalize
-        # calculate lane offset
+        # calculate lane offset (drive-side agnostic)
         lane_count = len(in_edge["lanes"])
-        if RIGHT_HAND_DRIVE:
-            pass
+        # road half-width at this node (prefer the edge end that IS this node)
+        if in_edge["outNode"] == coarse_route[i]["nodeId"]:
+            road_width = in_edge["outRadius"]
+        elif isinstance(in_edge["inRadius"], float):
+            road_width = in_edge["inRadius"]
         else:
-            # calculate road width
-            if in_edge["outNode"] == coarse_route[i]["nodeId"]:
-                road_width = in_edge["outRadius"]
-                global_lane_choice = in_edge["lanes"].count('-') + lane_choice
-            elif isinstance(in_edge["inRadius"], float):
-                road_width = in_edge["inRadius"]
-                global_lane_choice = in_edge["lanes"].count('+') + lane_choice
-            else:
-                road_width = get_node_radius(coarse_route[i]["nodeId"])
-                global_lane_choice = in_edge["lanes"].count('+') + lane_choice
-            road_width *= 2
-            # calculate lane width
-            lane_width = road_width / lane_count
-            if lane_count % 2 == 0:
-                lane_offset = lane_width * (global_lane_choice - lane_count/2.0 + 0.5)
-            else:
-                lane_offset = lane_width * (global_lane_choice - (lane_count-1)/2.0)
-            final_node_coords[0:2] += normal_xy * lane_offset
-        
+            road_width = get_node_radius(coarse_route[i]["nodeId"])
+        lane_width = (road_width * 2) / lane_count
+        # Orient the lanes string to OUR travel direction (prev -> current).
+        # lanes is stored in the edge's canonical inNode->outNode frame; index 0 is the
+        # leftmost lane and the index grows toward the geometric-RIGHT of travel. Flip when
+        # we traverse outNode->inNode. Then the legal ('+') lanes are a contiguous block and
+        # their STRING INDEX (not a count) gives the true lane-center position across the road.
+        if in_edge["inNode"] == coarse_route[i-1]["nodeId"]:
+            oriented = in_edge["lanes"]
+        else:
+            oriented = in_edge["lanes"][::-1]
+        legal_idx = [k for k, ch in enumerate(oriented) if ch == '+']
+        if not legal_idx:                 # degenerate (no '+'): fall back to all lanes
+            legal_idx = list(range(lane_count))
+        # lane_choice counts from the FAR curb inward; which side is the curb flips with the
+        # drive side. RIGHT_HAND_DRIVE=True -> drive on the LEFT -> curb is the low (left) side.
+        if RIGHT_HAND_DRIVE:
+            g = legal_idx[len(legal_idx) - 1 - min(lane_choice, len(legal_idx) - 1)]
+        else:
+            g = legal_idx[min(lane_choice, len(legal_idx) - 1)]
+        # lane center offset from the centerline along the geometric-right normal
+        lane_offset = lane_width * (g - (lane_count - 1) / 2.0)
+        final_node_coords[0:2] += normal_xy * lane_offset
+
         detailed_route.append(final_node_coords)
     idx_next += 1
     idx_done = idx_next

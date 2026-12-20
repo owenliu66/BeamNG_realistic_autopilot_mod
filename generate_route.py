@@ -25,7 +25,7 @@ import os
 os.chdir(r"C:\Users\davor\AppData\Local\BeamNG\BeamNG.drive\current\mods\unpacked\autopilot_probe\ref")
 # Read the raw route (ALL points, including the interpolated start/destination) and
 # the graph. Nodes/edges are read BEFORE matching (matching needs the node table).
-raw_route = read_csv(r"route.csv")
+raw_route = read_csv(r"current_route.csv")
 map_nodes = read_csv(r"graph_nodes.csv")
 map_edges = read_csv(r"graph_edges.csv")
 
@@ -56,7 +56,7 @@ for p in raw_route:
     dist = math.sqrt(best_d2) if best is not None else -1.0
     kept = best is not None and dist <= MATCH_MAX
     match_diag.append((best["id"] if best is not None else "?", dist, kept))
-    if kept:
+    if kept and best is not None:
         coarse_route.append({"x": p["x"], "y": p["y"], "z": p["z"], "nodeId": best["id"]})
 
 # The true final destination (last raw route point), re-appended after baking.
@@ -367,6 +367,22 @@ while c > 0:
     if count >= 10:
         break
 
+# Prepend the TRUE start point (raw first route point = the car / routePlanner origin),
+# mirroring routeBuilder.lua. It was dropped by matching (interpolated, off-graph), which
+# would otherwise make the route start ~27 m ahead of the car; the look-ahead selector then
+# measures from the nearest route point (progress~0) and skips the first waypoint. Prepending
+# the exact car position makes route[0] = the car so the first leg runs car -> first lane node.
+# Not chamfered/offset: it is the exact start, not a road vertex.
+if detailed_route:
+    _first = detailed_route[0]
+    _ds = ((_first[0] - float(raw_route[0]["x"])) ** 2
+           + (_first[1] - float(raw_route[0]["y"])) ** 2
+           + (_first[2] - float(raw_route[0]["z"])) ** 2)
+    if _ds >= 0.01:
+        detailed_route.insert(0, np.array([float(raw_route[0]["x"]),
+                                           float(raw_route[0]["y"]),
+                                           float(raw_route[0]["z"])]))
+
 # Append the true final destination (raw last route point), mirroring routeBuilder.lua.
 # It was dropped by matching (interpolated, off-graph); appending guarantees the route
 # ends AT the destination. Not chamfered/offset: it is the exact goal, not a road vertex.
@@ -406,4 +422,4 @@ def export_route_csv(outpath="current_route.csv"):
                 prev_kept = nid
             w.writerow([i, round(p["x"], 3), round(p["y"], 3), round(p.get("z", 0), 3),
                         nid, round(dist, 3), 1 if kept else 0, link])
-export_route_csv()
+export_route_csv("route_out.csv")

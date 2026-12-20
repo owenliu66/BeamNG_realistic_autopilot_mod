@@ -20,7 +20,11 @@
 --      route : 1-based array of {x,y,z} world points (coarse centreline, in order)
 --      opts  : { matchMax=0.05, minTurnAngleDeg=50, minTurnRadius=5,
 --                rightHandDrive=<bool or nil->read mapmgr.rules> }
---      The true final destination point (route[#route]) is appended to the output.
+--      The true START point (route[1], the car / routePlanner origin) is PREPENDED and the
+--      true final DESTINATION point (route[#route]) is APPENDED to the output, so the baked
+--      route spans the car exactly start-to-goal even though node matching drops both
+--      interpolated ends (they sit a few-to-27 m off the graph). See the prepend/append
+--      blocks in build() for why the START prepend is required for the look-ahead selector.
 --    routeBuilder.exportRoute(route, outpath, opts) -> {path,points,matched,dropped}
 --      Writes the route + node-matching diagnostics CSV (see the function comment).
 --    routeBuilder.stats() -> last bake/match diagnostics
@@ -399,6 +403,30 @@ function M.build(route, opts)
     while c1 > 0 and passes < 10 do
         c1 = chamferOnce(detailed, minTurnAngle, minTurnRadius)
         passes = passes + 1
+    end
+
+    -- Prepend the TRUE start point (the first raw route point = the car / routePlanner
+    -- origin). matchRoute drops it (interpolated, off-graph: its nearest node is a few-to-27 m
+    -- away), which makes the baked route start ~27 m AHEAD of the car. That is not cosmetic:
+    -- navStep measures the look-ahead from the NEAREST ROUTE point (progress), not from the
+    -- car. With the car behind route[1], progress pins near 0 and the look-ahead (progress+la)
+    -- lands well down the route, so the car steers toward waypoint 2 while still behind
+    -- waypoint 1 and cuts the first leg (the "selector picks the 2nd point" symptom). Prepending
+    -- the exact car position makes route[1] = the car, so progress = 0 = car and the first leg
+    -- genuinely runs car -> first lane node. Symmetric to the destination append below. It is
+    -- NOT chamfered or lane-offset: it is the exact start, not a road vertex. (Mirrors
+    -- generate_route.py prepending raw_route[0].)
+    local start = route[1]
+    if start and start.x then
+        local first = detailed[1]
+        local dup = first and ((first.x - start.x) ^ 2 + (first.y - start.y) ^ 2
+                               + ((first.z or 0) - (start.z or 0)) ^ 2 < 0.01)
+        lastStats.prependedStart = not dup
+        if not dup then
+            table.insert(detailed, 1, { x = start.x, y = start.y, z = start.z or 0 })
+        end
+    else
+        lastStats.prependedStart = false
     end
 
     -- Append the TRUE final destination point (the last raw route point). matchRoute

@@ -188,6 +188,22 @@ local cfg = {
     -- to the wheel, so driving the wheel requires the opposite sign. sign = -1 makes the
     -- servo law above intuitive (positive tau -> wheel toward positive).
     sign     = -1,
+
+    -- ---- NAVIGATION steering control law (see navStep). These are the slider-backed
+    -- lateral/longitudinal knobs; navStep reads them live. Defaults are first-pass, not
+    -- swept. maxWheelAngle sets the feed-forward gain (aim the wheels at the look-ahead
+    -- point); the heading PID is an optional trim on the car-heading vs target-heading error.
+    -- There is NO cross-track term (pure-pursuit with a tuned look-ahead centers the car).
+    maxWheelAngle = 30.0,  -- deg: front-wheel angle at FULL steering input. Feed-forward
+                           -- commands full lock when heading error = this. gain = 1/rad.
+                           -- Slider reaches 90 deg for race cars that hit full steering lock
+                           -- before the wheels reach the mechanical endstop.
+    minLookahead  = 5.0,   -- m: floor on look-ahead = max(minLookahead, laK * speed^laA).
+    laK           = 1.0,   -- look-ahead coefficient k.
+    laA           = 1.0,   -- look-ahead exponent a (1 = linear in speed).
+    hdKp          = 0.0,   -- heading-error P (extra on top of the feed-forward; default 0).
+    hdKi          = 0.0,   -- heading-error I (off by default; add for a steady heading offset).
+    hdKd          = 0.0,   -- heading-error D (off by default; add to damp heading overshoot).
 }
 
 -- ---------------------------------------------------------------------------
@@ -355,6 +371,15 @@ local TUNE_MAP = {
     -- tuned behaviour could not survive a spawn. Engineering hi is deliberately wider than
     -- the menu's 150; lo = 1 keeps a slider at 0 from freezing the command.
     {var = '$ap_slew', key = 'slewMax',     lo = 1.0, hi = 300.0},
+    -- Navigation steering-law knobs (added session 15). Engineering ranges are wider than
+    -- the menu display ranges; lo/hi keep a slider from driving the law somewhere unsafe.
+    {var = '$ap_maxwa', key = 'maxWheelAngle', lo = 5.0,  hi = 90.0},
+    {var = '$ap_minla', key = 'minLookahead',  lo = 2.0,  hi = 40.0},
+    {var = '$ap_lak',   key = 'laK',           lo = 0.0,  hi = 5.0},
+    {var = '$ap_laa',   key = 'laA',           lo = 0.2,  hi = 2.0},
+    {var = '$ap_hdkp',  key = 'hdKp',          lo = 0.0,  hi = 5.0},
+    {var = '$ap_hdki',  key = 'hdKi',          lo = 0.0,  hi = 2.0},
+    {var = '$ap_hdkd',  key = 'hdKd',          lo = 0.0,  hi = 5.0},
 }
 local SLIDER_BY_KEY = {}
 for _, m in ipairs(TUNE_MAP) do SLIDER_BY_KEY[m.key] = m end
@@ -1359,7 +1384,11 @@ nav = {
     lookaheadBase = 5.0,  -- fixed offset, meters
     lookaheadGain = 1.0,  -- gain: +1 m per (m/s) of speed
     kpSteer    = 1.0,     -- normalized lock units per radian heading error
-    maxRef     = 0.5,     -- clamp on S.ref (half lock max)
+    maxRef     = 0.95,    -- clamp on S.ref: +-95% of FULL steering lock. Kept below 1.0 so
+                          -- the command never slams the wheel into the G29 hardware endstop
+                          -- (which makes the servo oscillate against the stop). The feed-forward
+                          -- reaches this at a heading error of maxWheelAngle; the heading PID is
+                          -- clamped to a smaller band (hdMax) so it trims, never overrides.
     -- Sign mapping heading error -> steering reference. err = carHeading - targetHeading
     -- (clockwise-positive). To reduce a positive err the car must turn LEFT (decrease
     -- heading). Empirically (BeamNG 0.41 ETK): a POSITIVE S.ref drives the wheel to a
@@ -1371,10 +1400,18 @@ nav = {
     -- the route becomes unusable.
     arriveRadius   = 8.0,    -- release within this distance of the final point (m)
     lostCrossTrack = 150.0,  -- give up if the nearest route point stays farther (m)
-    -- Low-pass filter on the steering reference (the lock value), so look-ahead
-    -- jumps, sharp corners and route changes ramp the wheel instead of slamming it.
-    refFilterHz    = 2.0,    -- first-order corner (Hz); 0 disables the filter
-    refFiltered    = 0,      -- filtered reference state
+    -- NOTE: there is deliberately NO reference (steering-command) filter. The servo's own
+    -- force slew limit (cfg.slewMax) plus the wheel's physical inertia ramp the wheel, so
+    -- the reference is applied directly. (The old 2 Hz refFilterHz low-pass was removed.)
+    -- ---- heading-error PID state (the outer loop; gains live in cfg) ----
+    hdInteg        = 0,      -- heading-error integral term (reference units)
+    hdDerivF       = 0,      -- low-passed d(headingError)/dt (rad/s)
+    hdErrPrev      = nil,    -- previous heading-error sample for the derivative
+    hdDerivHz      = 1.0,    -- corner (Hz) on the heading-error derivative low-pass
+    hdIntMax       = 0.5,    -- anti-windup clamp on the heading integral (reference units)
+    hdMax          = 0.5,    -- clamp on the heading PID term (reference units): a trim band
+    ffRef          = 0,      -- debug: last feed-forward term
+    pidRef         = 0,      -- debug: last heading-PID term (signed, steerSign applied)
     disarmReason   = nil,    -- set when nav auto-disengages ('arrived' / 'lost...')
     -- debug
     targetX    = 0,
@@ -1929,6 +1966,7 @@ end
 local function navDisarm(reason)
     nav.active = false
     nav.disarmReason = reason
+    nav.hdInteg, nav.hdDerivF, nav.hdErrPrev = 0, 0, nil   -- clear the heading-error PID state
     S.armed = false
     S.gen = nil
     release()
@@ -1955,8 +1993,14 @@ navStep = function(sdt)
     local speed = math.sqrt(vel.x * vel.x + vel.y * vel.y)
     nav.speed = speed
 
-    -- Speed-dependent look-ahead: base + gain * speed
-    local la = nav.lookaheadBase + nav.lookaheadGain * speed
+    -- Speed-dependent look-ahead: max(minLookahead, laK * speed^laA).
+    -- Replaces the old base + gain*speed. minLookahead is the low-speed floor; laA shapes
+    -- the growth (a=1 linear, a=0.5 sqrt). At standstill la = minLookahead.
+    local la = 0
+    if speed > 0.05 and cfg.laK > 0 then
+        la = cfg.laK * (speed ^ cfg.laA)
+    end
+    la = math.max(cfg.minLookahead, la)
     nav.lookahead = la
 
     -- Find nearest point on route. Re-acquire with a full scan if we've lost the
@@ -2067,26 +2111,56 @@ navStep = function(sdt)
     local dy = nav.targetY - pos.y
     nav.targetHeading = math.atan2(dx, dy)
 
-    -- Heading error
-    nav.headingError = normalizeAngle(carHeading - nav.targetHeading)
+    -- Heading error (car heading vs the look-ahead / target heading). This is BOTH the
+    -- feed-forward input and the PID error.
+    local e_h = normalizeAngle(carHeading - nav.targetHeading)
+    nav.headingError = e_h
     nav.heading = carHeading
 
-    -- P controller: heading error -> normalized lock reference (sign-corrected so
-    -- the loop is negative feedback; see nav.steerSign).
-    local ref = nav.steerSign * nav.kpSteer * nav.headingError
-    ref = clamp(ref, -nav.maxRef, nav.maxRef)
+    -- ---- Steering control law: feed-forward (aim the front wheels at the look-ahead point)
+    -- + a PID on the HEADING error (car heading vs target heading). There is deliberately NO
+    -- cross-track term: with a well-tuned look-ahead, pure-pursuit already centers the car in
+    -- steady state -- the look-ahead chord shortens the path radius, which balances the tyre
+    -- slip angle in a corner -- so a separate lateral-distance controller only adds an
+    -- unstable mode. The feed-forward maps heading error to normalized lock so a heading error
+    -- of maxWheelAngle (the front-wheel angle at FULL steering input) commands FULL lock:
+    -- refFF = headingError / maxWheelAngleRad, clamped to +-1 (this IS the proportional
+    -- response). The heading PID adds a tunable P/I/D on the SAME error (P default 0). Both
+    -- carry nav.steerSign (negative feedback; see nav.steerSign).
+    local mwaRad = (cfg.maxWheelAngle and cfg.maxWheelAngle > 0)
+        and (cfg.maxWheelAngle * math.pi / 180) or math.rad(30)
 
-    -- Low-pass filter the reference so look-ahead jumps / sharp corners / route
-    -- changes ramp the wheel instead of slamming it. First-order, corner refFilterHz.
-    local fc = nav.refFilterHz
-    if fc and fc > 0 and sdt and sdt > 0 then
-        local a = 1 - math.exp(-sdt * 2 * math.pi * fc)
-        nav.refFiltered = nav.refFiltered + a * (ref - nav.refFiltered)
-        S.ref = nav.refFiltered
-    else
-        nav.refFiltered = ref
-        S.ref = ref
+    -- Feed-forward: wheels aimed at the look-ahead point (the proportional response).
+    local ff = nav.steerSign * clamp(e_h / mwaRad, -1, 1)
+    nav.ffRef = ff
+
+    -- Heading-error PID (reference units), clamped to a trim band so it refines but never
+    -- overrides the feed-forward. Derivative on the measurement, low-passed.
+    local dRaw = 0
+    if sdt and sdt > 0 then
+        if nav.hdErrPrev ~= nil then dRaw = (e_h - nav.hdErrPrev) / sdt end
+        nav.hdErrPrev = e_h
     end
+    local ad = 1 - math.exp(-(sdt or 0) * 2 * math.pi * nav.hdDerivHz)
+    nav.hdDerivF = nav.hdDerivF + ad * (dRaw - nav.hdDerivF)
+
+    local pid = clamp(cfg.hdKp * e_h + nav.hdInteg + cfg.hdKd * nav.hdDerivF,
+                      -nav.hdMax, nav.hdMax)
+    nav.pidRef = nav.steerSign * pid
+
+    local refRaw = ff + nav.pidRef
+    local ref = clamp(refRaw, -nav.maxRef, nav.maxRef)
+    -- Conditional anti-windup: integrate the heading error only while the total reference is
+    -- NOT saturated (freeze it exactly when the wheels are already at the limit).
+    if cfg.hdKi > 0 and ref == refRaw then
+        nav.hdInteg = clamp(nav.hdInteg + cfg.hdKi * e_h * (sdt or 0),
+                            -nav.hdIntMax, nav.hdIntMax)
+    end
+
+    -- No reference filter: the steering command is applied directly to S.ref. The servo's
+    -- own force slew limit (cfg.slewMax) plus the wheel's physical inertia ramp the wheel,
+    -- so the reference itself is not smoothed.
+    S.ref = ref
     S.refRate = 0
 
     -- Debug trace recorder: sample the lane-decision state so a drive can be replayed
@@ -2376,7 +2450,8 @@ function M.navigate(on)
         S.armed = true
         S.gen = nil  -- stop any test track
         nav.disarmReason = nil
-        nav.refFiltered = S.wheel   -- bumpless: reference starts at the current wheel
+        -- reset the heading-error PID so a fresh engage starts from a clean integral/derivative
+        nav.hdInteg, nav.hdDerivF, nav.hdErrPrev = 0, 0, nil
         -- Ensure the nav graph (lanes + radii) is loaded so lane keeping can run.
         -- mapmgr.mapData is nil for a player car until requested; this is async and may
         -- take a frame, so the first steps simply follow the centreline until it arrives.
@@ -2438,7 +2513,6 @@ function M.navStatus()
         kpSteer = nav.kpSteer,
         maxRef = nav.maxRef,
         steerSign = nav.steerSign,
-        refFilterHz = nav.refFilterHz,
         arriveRadius = nav.arriveRadius,
         disarmReason = nav.disarmReason,
         heading = nav.heading,
@@ -2457,6 +2531,18 @@ function M.navStatus()
         baked = nav.baked,
         bakeErr = nav.bakeErr,
         coarsePoints = nav.coarseRoute and #nav.coarseRoute or 0,
+        -- steering-law diagnostics + live cfg knobs
+        hdInteg = nav.hdInteg,
+        hdDerivF = nav.hdDerivF,
+        ffRef = nav.ffRef,
+        pidRef = nav.pidRef,
+        maxWheelAngle = cfg.maxWheelAngle,
+        minLookahead = cfg.minLookahead,
+        laK = cfg.laK,
+        laA = cfg.laA,
+        hdKp = cfg.hdKp,
+        hdKi = cfg.hdKi,
+        hdKd = cfg.hdKd,
     }
 end
 
@@ -2465,7 +2551,8 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if lookaheadBase then nav.lookaheadBase = lookaheadBase end
     if lookaheadGain then nav.lookaheadGain = lookaheadGain end
     if maxRef then nav.maxRef = maxRef end
-    if refFilterHz then nav.refFilterHz = refFilterHz end
+    -- refFilterHz is a retained positional placeholder only (the reference filter was
+    -- removed); it is intentionally ignored. Use navTune2 for the active nav-law knobs.
     if arriveRadius then nav.arriveRadius = arriveRadius end
     if laneFollow ~= nil then nav.laneFollow = laneFollow end
     if laneSide ~= nil then nav.laneSide = laneSide end
@@ -2481,8 +2568,24 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
     if laneVCLeftOnly ~= nil then nav.laneVCLeftOnly = laneVCLeftOnly end
     if laneCornerMinRad ~= nil then nav.laneCornerMinRad = laneCornerMinRad end
     if laneCornerArmLen ~= nil then nav.laneCornerArmLen = laneCornerArmLen end
-    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d refFilt=%.1fHz arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d cornerMin=%.2f armLen=%.1f',
-        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.refFilterHz, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly, nav.laneCornerMinRad, nav.laneCornerArmLen)
+    return string.format('nav: kpSteer=%.2f laBase=%.1f laGain=%.2f maxRef=%.2f steerSign=%d arrive=%.1fm laneFollow=%d laneSide=%d scanAhead=%.0fm arc=%.0fm minRad=%.2f sharp=%.2f atLA=%d virtC=%d fillet=%d fScale=%.2f vcLeftOnly=%d cornerMin=%.2f armLen=%.1f',
+        nav.kpSteer, nav.lookaheadBase, nav.lookaheadGain, nav.maxRef, nav.steerSign, nav.arriveRadius, nav.laneFollow, nav.laneSide, nav.laneScanAhead, nav.laneArc, nav.laneTurnMinRad, nav.laneTurnSharp, nav.laneAtLookAhead, nav.laneVirtualCorner, nav.laneFillet, nav.laneFilletScale, nav.laneVCLeftOnly, nav.laneCornerMinRad, nav.laneCornerArmLen)
+end
+
+-- Console tuning for the new steering law (the sliders are the primary path; this is the
+-- no-respawn console twin). navTune2(maxWheelAngle, minLookahead, laK, laA, hdKp, hdKi, hdKd,
+-- maxRef). Any nil arg is left unchanged. Writes LIVE cfg only (never the menu records).
+function M.navTune2(maxWheelAngle, minLookahead, laK, laA, hdKp, hdKi, hdKd, maxRef)
+    if maxWheelAngle ~= nil then cfg.maxWheelAngle = clamp(finite(maxWheelAngle, cfg.maxWheelAngle), 5, 90) end
+    if minLookahead  ~= nil then cfg.minLookahead  = clamp(finite(minLookahead,  cfg.minLookahead),  2, 40) end
+    if laK           ~= nil then cfg.laK           = clamp(finite(laK,           cfg.laK),           0, 5) end
+    if laA           ~= nil then cfg.laA           = clamp(finite(laA,           cfg.laA),           0.2, 2.0) end
+    if hdKp          ~= nil then cfg.hdKp          = clamp(finite(hdKp,          cfg.hdKp),          0, 5) end
+    if hdKi          ~= nil then cfg.hdKi          = clamp(finite(hdKi,          cfg.hdKi),          0, 2) end
+    if hdKd          ~= nil then cfg.hdKd          = clamp(finite(hdKd,          cfg.hdKd),          0, 5) end
+    if maxRef        ~= nil then nav.maxRef        = clamp(finite(maxRef,        nav.maxRef),        0.1, 0.95) end
+    return string.format('nav law: maxWheelAngle=%.0f deg minLA=%.1f laK=%.2f laA=%.2f hdKp=%.3f hdKi=%.3f hdKd=%.3f maxRef=%.2f',
+        cfg.maxWheelAngle, cfg.minLookahead, cfg.laK, cfg.laA, cfg.hdKp, cfg.hdKi, cfg.hdKd, nav.maxRef)
 end
 
 -- Bake toggle + on-demand re-bake. navBake(true|false) turns the offline baker on/off
@@ -2509,9 +2612,10 @@ function M.navBake(on)
     local pos = obj:getPosition()
     nav.progress = nearestOnRoute(pos.x, pos.y, pos.z, true)
     local s = routeBuilder and routeBuilder.stats() or {}
-    return string.format('baking %s: %d pts from %d coarse (junctions %d, laneAdj %d, chamferPasses %d)%s',
+    return string.format('baking %s: %d pts from %d coarse (junctions %d, laneAdj %d, chamferPasses %d, startPrepended %s, destAppended %s)%s',
         ok and 'ON' or 'FAILED', #nav.route, #nav.coarseRoute,
         s.junctions or 0, s.laneAdjs or 0, s.chamferPasses or 0,
+        tostring(s.prependedStart), tostring(s.appendedDestination),
         (not ok and nav.bakeErr) and (' ['..nav.bakeErr..']') or '')
 end
 

@@ -44,7 +44,12 @@ local M = {}
 --  configuration (jbeam-overridable: put these in the controller section row)
 -- ---------------------------------------------------------------------------
 -- DEFAULTS BAKED IN 2026-12-16 (session 6b) from the at-speed �0.20 sweep (HANDOVER.md �5.10c):
---   kp 50, kd 8, ki 10, intMax 8, ffbCancel 1, forceMax 10, slewMax 60, posFilterHz 20
+--   kp 50, kd 5, ki 30, intMax 8, ffbCancel 0.7, forceMax 10, slewMax 150, posFilterHz 20
+--   NAV: maxWheelAngle 45, minLookahead 5, laK 2, laA 0.8, hdKslip 0.2, hdKslipD 0.2, hdKi 0, hdKd 0.1,
+--   hdDerivHz 100, hdMax 0.9, dMode 1, slipSpdMin 2, slipSpdFull 10.
+--   RE-BAKED 2026-12-20 (session 15e) from the player's live drive tuning, kept in step with the jbeam
+--   `variables` defaults. The 6b servo-sweep values below are the historical servo baseline; the driving-
+--   tuned values above supersede them (kd 8->5, ki 10->30, ffbCancel 1->0.7, slewMax 60->150).
 -- Measured on BeamNG 0.41 / ETK 844 / Logitech G29 / map smallgrid, 60 km/h, �0.20 norm
 -- square wave at 0.2 Hz, 24-34 edges per set: settle 1.10[1.24] s, ssErr 0.0019 norm,
 -- asymmetry 0.0008 (eliminated), IAE 0.317, 7.7% saturation at step edges.
@@ -56,7 +61,7 @@ local M = {}
 -- step -- a preset carrying old values silently wins over everything here.
 local cfg = {
     kp       = 50.0,   -- FFB units per normalized lock unit of error
-    kd       = 8.00,   -- FFB units per normalized lock unit / s
+    kd       = 5.00,   -- FFB units per normalized lock unit / s
     kff      = 0.0,    -- feed-forward on reference rate (never swept, section 5.3.6)
     -- Integral term. Needed because the load is not symmetric: caster / positive trail
     -- makes the car self-centre as soon as it is actually driving, and the steering
@@ -67,14 +72,14 @@ local cfg = {
     -- steady-state error and settle tail (winner max settle 0.80 s vs 2.12 s with ki=1.5).
     -- A Coulomb/stiction plant plus an integrator is a limit-cycle pair. If driving later
     -- needs a trim term, the best integral setting tried was ki = 1.5 with intMax = 3.
-    ki       = 10.0,   -- game force per (normalized lock unit * second)
+    ki       = 30.0,   -- game force per (normalized lock unit * second)
     intMax   = 8.0,    -- hard clamp on the integral term, game force units (anti-windup)
     -- The car's own steering reaction (caster self-centring, tyre scrub, column
     -- friction) is reconstructed from the FFB force the game already computes and can be
     -- cancelled by the servo. 0 = full road feel, 1 = transparent wheel (the DEFAULT now).
     -- A/B at identical gains (kp30 kd5): settle 0.54 s vs 2.48 s, ssErr 0.0071 vs 0.0517.
     -- It only works because roadFSrc = 1 feeds it the MEASURED tap value (section 5.7).
-    ffbCancel= 1.0,    -- 0..1 fraction of that reaction to null out WHILE THE SERVO RUNS
+    ffbCancel= 0.7,    -- 0..1 fraction of that reaction to null out WHILE THE SERVO RUNS
     -- Manual / servo-OFF road-feel scale. The autopilot always uses ffbCancel above; this
     -- is an INDEPENDENT fraction applied only when the servo is disarmed, so the player
     -- keeps their preferred feel while driving by hand. Pure feedforward from the measured
@@ -133,7 +138,7 @@ local cfg = {
     -- 10, 0/793 rows saturated, and simply ramping to full force cost ~0.42 s). 60 game
     -- units/s = full scale in 0.17 s. It is now also a slider ($ap_slew) so it survives a
     -- respawn instead of silently reverting.
-    slewMax  = 60.0,   -- wheel force ramp, game units / s
+    slewMax  = 150.0,  -- wheel force ramp, game units / s
     deadband = 0.0015, -- normalized lock units (~0.4 deg at 510 deg lock)
     rateHz   = 50,     -- recorder sample rate
     -- PHYSICS TAP: install a read-only hydros.testHook so the road term is MEASURED
@@ -194,16 +199,37 @@ local cfg = {
     -- swept. maxWheelAngle sets the feed-forward gain (aim the wheels at the look-ahead
     -- point); the heading PID is an optional trim on the car-heading vs target-heading error.
     -- There is NO cross-track term (pure-pursuit with a tuned look-ahead centers the car).
-    maxWheelAngle = 30.0,  -- deg: front-wheel angle at FULL steering input. Feed-forward
+    maxWheelAngle = 45.0,  -- deg: front-wheel angle at FULL steering input. Feed-forward
                            -- commands full lock when heading error = this. gain = 1/rad.
                            -- Slider reaches 90 deg for race cars that hit full steering lock
                            -- before the wheels reach the mechanical endstop.
     minLookahead  = 5.0,   -- m: floor on look-ahead = max(minLookahead, laK * speed^laA).
-    laK           = 1.0,   -- look-ahead coefficient k.
-    laA           = 1.0,   -- look-ahead exponent a (1 = linear in speed).
-    hdKp          = 0.0,   -- heading-error P (extra on top of the feed-forward; default 0).
+    laK           = 2.0,   -- look-ahead coefficient k.
+    laA           = 0.8,   -- look-ahead exponent a (1 = linear in speed).
+    hdKslip       = 0.2,   -- SIDESLIP feedback gain (session 15e): k_beta on (velocityHeading - carHeading).
+                           -- Steers the car back toward its velocity vector = the oversteer correction. It
+                           -- REPLACED the redundant heading-P (the feed-forward already provides the
+                           -- proportional response via 1/maxWheelAngle). Default 0; raise if the tail pushes wide.
     hdKi          = 0.0,   -- heading-error I (off by default; add for a steady heading offset).
-    hdKd          = 0.0,   -- heading-error D (off by default; add to damp heading overshoot).
+    hdKd          = 0.1,   -- heading-error D (off by default; add to damp heading overshoot).
+    -- Heading-PID derivative knobs (session 15d; slider-backed, read live by navStep).
+    hdDerivHz     = 100.0, -- corner (Hz) on the derivative low-pass. The yaw-rate damper must PASS
+                           -- the weave it damps (~0.5-1 Hz), so raise to ~3-5 Hz for a damper; a low
+                           -- value (1 Hz) low-passes the weave away and the D term does nothing. This SAME
+                           -- corner also filters the SIDESLIP-RATE derivative (session 15e) - one knob,
+                           -- minimum delay; raise toward 100 Hz for an essentially raw (unfiltered) derivative.
+    hdMax         = 0.9,   -- clamp on the heading PID term (reference/lock units): a trim band so the
+                           -- PID refines but never overrides the feed-forward. Raise if the trim saturates.
+    dMode         = 1,     -- D-term source (numeric for the jbeam two-stop switch): 1 = 'meas' yaw-rate
+                           -- damper (default, no node-boundary jolt), 0 = 'err' legacy heading-error D.
+    slipSpdMin      = 2.0,   -- m/s: SIDESLIP feedback fully OFF at/below this speed. The velocity heading
+                           -- atan2(vel.x,vel.y) is degenerate/noisy near standstill, so the oversteer term
+                           -- must not act there. Linear ramp from 0 at this speed to full at slipSpdFull.
+    slipSpdFull     = 10.0,  -- m/s: SIDESLIP feedback at FULL strength at/above this speed (~36 km/h).
+    hdKslipD        = 0.2,   -- SIDESLIP-RATE derivative gain (session 15e): k on d(sideslip)/dt. Adds phase
+                           -- LEAD so the oversteer correction anticipates the tail stepping out instead of
+                           -- reacting after beta has grown (compensates actuator/tyre/servo delay). Default 0.
+                           -- Its derivative is low-passed by the SAME corner as the heading D (cfg.hdDerivHz).
 }
 
 -- ---------------------------------------------------------------------------
@@ -358,9 +384,9 @@ local recordTick  -- defined in the recorder section; called from update() at ph
 -- lo/hi are the ENGINEERING ranges: a slider can never drive a gain somewhere that makes
 -- the servo law unsafe, even if the menu range were wider.
 local TUNE_MAP = {
-    {var = '$ap_kp',   key = 'kp',          lo = 0.0, hi = 60.0},
+    {var = '$ap_kp',   key = 'kp',          lo = 0.0, hi = 100.0},   -- widened 60->100 for high-speed servo authority
     {var = '$ap_kd',   key = 'kd',          lo = 0.0, hi = 10.0},
-    {var = '$ap_ki',   key = 'ki',          lo = 0.0, hi = 20.0},
+    {var = '$ap_ki',   key = 'ki',          lo = 0.0, hi = 100.0},   -- widened 20->100 (headroom; intMax still clamps)
     {var = '$ap_imax', key = 'intMax',      lo = 0.0, hi = 10.0},
     {var = '$ap_ffb',  key = 'ffbCancel',   lo = 0.0, hi = 1.0, scale = 0.01},  -- menu is percent
     {var = '$ap_ffbi', key = 'ffbCancelIdle', lo = 0.0, hi = 1.0, scale = 0.01},  -- menu is percent; servo-OFF road-feel scale
@@ -377,9 +403,16 @@ local TUNE_MAP = {
     {var = '$ap_minla', key = 'minLookahead',  lo = 2.0,  hi = 40.0},
     {var = '$ap_lak',   key = 'laK',           lo = 0.0,  hi = 5.0},
     {var = '$ap_laa',   key = 'laA',           lo = 0.2,  hi = 2.0},
-    {var = '$ap_hdkp',  key = 'hdKp',          lo = 0.0,  hi = 5.0},
+    {var = '$ap_hdslip',key = 'hdKslip',       lo = 0.0,  hi = 5.0},  -- sideslip feedback (replaced heading-P, redundant)
+    {var = '$ap_hdslipd',key = 'hdKslipD',      lo = 0.0,  hi = 5.0},  -- sideslip-RATE derivative (phase lead / delay compensation)
     {var = '$ap_hdki',  key = 'hdKi',          lo = 0.0,  hi = 2.0},
     {var = '$ap_hdkd',  key = 'hdKd',          lo = 0.0,  hi = 5.0},
+    -- Heading-PID derivative knobs (session 15d). hdDerivHz/hdMax are ranges; dMode is a two-stop
+    -- switch (0 = legacy heading-error D, 1 = yaw-rate damper) because 0.41 has no boolean var type.
+    -- hdDerivHz hi 100 = essentially no filter (raw yaw rate) for the damper.
+    {var = '$ap_dhz',   key = 'hdDerivHz',     lo = 0.1,  hi = 100.0},
+    {var = '$ap_hdmax', key = 'hdMax',         lo = 0.05, hi = 1.0},
+    {var = '$ap_dmode', key = 'dMode',         lo = 0,    hi = 1},
 }
 local SLIDER_BY_KEY = {}
 for _, m in ipairs(TUNE_MAP) do SLIDER_BY_KEY[m.key] = m end
@@ -1406,10 +1439,11 @@ nav = {
     -- ---- heading-error PID state (the outer loop; gains live in cfg) ----
     hdInteg        = 0,      -- heading-error integral term (reference units)
     hdDerivF       = 0,      -- low-passed d(headingError)/dt (rad/s)
-    hdErrPrev      = nil,    -- previous heading-error sample for the derivative
-    hdDerivHz      = 1.0,    -- corner (Hz) on the heading-error derivative low-pass
+    hdErrPrev      = nil,    -- previous heading-error sample for the derivative (cfg.dMode=0 'err')
+    headingPrev    = nil,    -- previous CAR heading for the yaw-rate derivative (cfg.dMode=1 'meas')
+    slipErrPrev    = nil,    -- previous sideslip angle for the sideslip-rate derivative (session 15e)
+    slipDerivF     = 0,      -- low-passed d(sideslip)/dt (rad/s)
     hdIntMax       = 0.5,    -- anti-windup clamp on the heading integral (reference units)
-    hdMax          = 0.5,    -- clamp on the heading PID term (reference units): a trim band
     ffRef          = 0,      -- debug: last feed-forward term
     pidRef         = 0,      -- debug: last heading-PID term (signed, steerSign applied)
     disarmReason   = nil,    -- set when nav auto-disengages ('arrived' / 'lost...')
@@ -1966,7 +2000,8 @@ end
 local function navDisarm(reason)
     nav.active = false
     nav.disarmReason = reason
-    nav.hdInteg, nav.hdDerivF, nav.hdErrPrev = 0, 0, nil   -- clear the heading-error PID state
+    nav.hdInteg, nav.hdDerivF, nav.hdErrPrev, nav.headingPrev = 0, 0, nil, nil   -- clear heading PID state
+    nav.slipErrPrev, nav.slipDerivF = nil, 0   -- clear the sideslip-rate derivative state
     S.armed = false
     S.gen = nil
     release()
@@ -2117,6 +2152,13 @@ navStep = function(sdt)
     nav.headingError = e_h
     nav.heading = carHeading
 
+    -- SIDESLIP angle (session 15e): the signed angle from the car's heading to its VELOCITY vector,
+    -- e_beta = normalizeAngle(velocityHeading - carHeading). When the car oversteers the rear steps
+    -- out and the velocity vector lags the heading; steering back toward the velocity vector (pointing
+    -- where you are actually going) is the textbook oversteer correction -- the classic ESC sideslip
+    -- feedback. velHeading uses the same atan2(east,north) convention as carHeading. Near standstill
+    -- velHeading is noisy, so this term only matters once the car is actually moving.
+
     -- ---- Steering control law: feed-forward (aim the front wheels at the look-ahead point)
     -- + a PID on the HEADING error (car heading vs target heading). There is deliberately NO
     -- cross-track term: with a well-tuned look-ahead, pure-pursuit already centers the car in
@@ -2135,17 +2177,83 @@ navStep = function(sdt)
     nav.ffRef = ff
 
     -- Heading-error PID (reference units), clamped to a trim band so it refines but never
-    -- overrides the feed-forward. Derivative on the measurement, low-passed.
+    -- overrides the feed-forward. The derivative is ON THE MEASUREMENT (cfg.dMode=1 'meas', the
+    -- default): it differentiates the CAR's own yaw rate d(carHeading)/dt, NOT the heading error.
+    -- This is a yaw-rate damper and it removes the reference-derivative kick: the baked path is
+    -- only chamfered (50 deg / 5 m), so its tangent STEPS at each route vertex and d(targetHeading)/dt
+    -- spikes there; differentiating the heading error carried that spike into hdKd and jolted the
+    -- wheel at node boundaries. Yaw rate is continuous, so the D term is smooth. cfg.dMode=0 'err'
+    -- reverts to the legacy derivative-on-error d(headingError)/dt. P and I always act on the raw
+    -- heading error e_h; only D is differentiated and low-passed (cfg.hdDerivHz).
     local dRaw = 0
     if sdt and sdt > 0 then
-        if nav.hdErrPrev ~= nil then dRaw = (e_h - nav.hdErrPrev) / sdt end
-        nav.hdErrPrev = e_h
+        if cfg.dMode ~= nil and cfg.dMode < 0.5 then
+            if nav.hdErrPrev ~= nil then dRaw = (e_h - nav.hdErrPrev) / sdt end
+            nav.hdErrPrev = e_h
+        else
+            -- yaw rate from the WRAPPED heading delta: carHeading = atan2(fv.x,fv.y) sweeps the
+            -- whole circle and wraps at +-pi, so normalizeAngle the per-step difference first.
+            if nav.headingPrev ~= nil then dRaw = normalizeAngle(carHeading - nav.headingPrev) / sdt end
+            nav.headingPrev = carHeading
+        end
     end
-    local ad = 1 - math.exp(-(sdt or 0) * 2 * math.pi * nav.hdDerivHz)
+    local ad = 1 - math.exp(-(sdt or 0) * 2 * math.pi * (cfg.hdDerivHz or 1.0))
     nav.hdDerivF = nav.hdDerivF + ad * (dRaw - nav.hdDerivF)
 
-    local pid = clamp(cfg.hdKp * e_h + nav.hdInteg + cfg.hdKd * nav.hdDerivF,
-                      -nav.hdMax, nav.hdMax)
+    -- Heading trim (reference units), clamped to one trim band (hdMax) so it refines but never
+    -- overrides the feed-forward. Three terms:
+    --  * SIDESLIP feedback  -cfg.hdKslip * e_beta  (session 15e): steers back toward the velocity
+    --    vector to catch oversteer. It REPLACED the heading-P, which was redundant with the
+    --    feed-forward (both proportional to the heading error; that gain is 1/maxWheelAngle). The
+    --    NEGATIVE sign is because pid is multiplied by steerSign(-1) below: a positive sideslip
+    --    (velocity to the RIGHT of the nose, e.g. rear stepping out in a LEFT turn) must command a
+    --    RIGHT steer to catch it, so -k_beta*e_beta * steerSign = + (right).
+    --  * integral  hdInteg  (on the heading error e_h, anti-windup below) for a steady heading offset.
+    --  * yaw-rate D  cfg.hdKd * hdDerivF  (session 15d; derivative-on-measurement, dMode=1 'meas'
+    --    differentiates the CAR yaw rate so it never receives the reference-derivative kick at route
+    --    vertices; dMode=0 'err' reverts to the legacy heading-error derivative).
+    local velHeading = math.atan2(vel.x, vel.y)
+    local e_beta = normalizeAngle(velHeading - carHeading)
+    nav.sideslip = e_beta
+    -- Speed gate (session 15e): atan2(vel.x,vel.y) is degenerate near standstill (vel ~ 0 -> the heading
+    -- is noise), so ramp the sideslip feedback from 0 at cfg.slipSpdMin (2 m/s) to full at cfg.slipSpdFull
+    -- (10 m/s), linear between. Below the floor the term contributes nothing; at/above the ceiling it is
+    -- full strength. slipScale is the multiplier applied to the sideslip term (and reported for debug).
+    local smin  = cfg.slipSpdMin or 2.0
+    local sfull = cfg.slipSpdFull or 10.0
+    local slipScale
+    if sfull > smin and speed > smin then
+        slipScale = (speed - smin) / (sfull - smin)
+        if slipScale > 1 then slipScale = 1 end
+    else
+        slipScale = (speed >= sfull) and 1 or 0
+    end
+    nav.slipScale = slipScale
+    -- SIDESLIP-RATE derivative (session 15e): d(e_beta)/dt phase-lead term that compensates for the
+    -- system delay (actuator + tyre + servo lag) so the oversteer correction ANTICIPATES the tail
+    -- stepping out instead of reacting after beta has already grown. Wrap-safe difference (e_beta is
+    -- normalizeAngle'd so it can jump +-2pi). Gated by slipScale (beta itself is degenerate near
+    -- standstill) and low-passed at cfg.hdDerivHz (the SAME corner as the heading D - one knob, minimum
+    -- delay; differentiating atan2(vel) amplifies noise so it is not left fully raw). While
+    -- gated (slipScale<=0) the filter state is cleared and e_beta is tracked, so ramp-up starts clean.
+    local betaDotRaw = 0
+    if sdt and sdt > 0 then
+        if slipScale > 0 then
+            if nav.slipErrPrev ~= nil then betaDotRaw = normalizeAngle(e_beta - nav.slipErrPrev) / sdt end
+            nav.slipErrPrev = e_beta
+        else
+            nav.slipErrPrev = e_beta
+            nav.slipDerivF = 0
+        end
+    end
+    local ad2 = 1 - math.exp(-(sdt or 0) * 2 * math.pi * (cfg.hdDerivHz or 1.0))
+    nav.slipDerivF = nav.slipDerivF + ad2 * (betaDotRaw - nav.slipDerivF)
+    -- pid = [P on sideslip] + [D on sideslip rate] + [heading I] + [yaw-rate D], clamped to one trim band.
+    -- The sideslip D carries the SAME sign as the P (both steer the nose toward the velocity vector):
+    -- betaDot>0 (beta growing, e.g. rear stepping out) -> more counter-steer, EARLIER (phase lead).
+    local pid = clamp(-cfg.hdKslip * slipScale * e_beta - (cfg.hdKslipD or 0) * slipScale * nav.slipDerivF
+                      + nav.hdInteg + cfg.hdKd * nav.hdDerivF,
+                      -(cfg.hdMax or 0.5), (cfg.hdMax or 0.5))
     nav.pidRef = nav.steerSign * pid
 
     local refRaw = ff + nav.pidRef
@@ -2451,7 +2559,8 @@ function M.navigate(on)
         S.gen = nil  -- stop any test track
         nav.disarmReason = nil
         -- reset the heading-error PID so a fresh engage starts from a clean integral/derivative
-        nav.hdInteg, nav.hdDerivF, nav.hdErrPrev = 0, 0, nil
+        nav.hdInteg, nav.hdDerivF, nav.hdErrPrev, nav.headingPrev = 0, 0, nil, nil
+        nav.slipErrPrev, nav.slipDerivF = nil, 0   -- clear the sideslip-rate derivative state
         -- Ensure the nav graph (lanes + radii) is loaded so lane keeping can run.
         -- mapmgr.mapData is nil for a player car until requested; this is async and may
         -- take a frame, so the first steps simply follow the centreline until it arrives.
@@ -2536,13 +2645,23 @@ function M.navStatus()
         hdDerivF = nav.hdDerivF,
         ffRef = nav.ffRef,
         pidRef = nav.pidRef,
+        dMode = (cfg.dMode ~= nil and cfg.dMode < 0.5) and 'err' or 'meas',
+        dModeNum = cfg.dMode,
+        hdDerivHz = cfg.hdDerivHz,
+        hdMax = cfg.hdMax,
         maxWheelAngle = cfg.maxWheelAngle,
         minLookahead = cfg.minLookahead,
         laK = cfg.laK,
         laA = cfg.laA,
-        hdKp = cfg.hdKp,
+        hdKslip = cfg.hdKslip,
+        hdKslipD = cfg.hdKslipD,
+        slipDerivF = nav.slipDerivF,
+        slipScale = nav.slipScale,
+        slipSpdMin = cfg.slipSpdMin,
+        slipSpdFull = cfg.slipSpdFull,
         hdKi = cfg.hdKi,
         hdKd = cfg.hdKd,
+        sideslip = nav.sideslip,
     }
 end
 
@@ -2573,19 +2692,43 @@ function M.navTune(kpSteer, lookaheadBase, lookaheadGain, maxRef, refFilterHz, a
 end
 
 -- Console tuning for the new steering law (the sliders are the primary path; this is the
--- no-respawn console twin). navTune2(maxWheelAngle, minLookahead, laK, laA, hdKp, hdKi, hdKd,
--- maxRef). Any nil arg is left unchanged. Writes LIVE cfg only (never the menu records).
-function M.navTune2(maxWheelAngle, minLookahead, laK, laA, hdKp, hdKi, hdKd, maxRef)
+-- no-respawn console twin). navTune2(maxWheelAngle, minLookahead, laK, laA, hdKslip, hdKi, hdKd,
+-- maxRef, hdKslipD). Any nil arg is left unchanged. Writes LIVE cfg only (never the menu records).
+function M.navTune2(maxWheelAngle, minLookahead, laK, laA, hdKslip, hdKi, hdKd, maxRef, hdKslipD)
     if maxWheelAngle ~= nil then cfg.maxWheelAngle = clamp(finite(maxWheelAngle, cfg.maxWheelAngle), 5, 90) end
     if minLookahead  ~= nil then cfg.minLookahead  = clamp(finite(minLookahead,  cfg.minLookahead),  2, 40) end
     if laK           ~= nil then cfg.laK           = clamp(finite(laK,           cfg.laK),           0, 5) end
     if laA           ~= nil then cfg.laA           = clamp(finite(laA,           cfg.laA),           0.2, 2.0) end
-    if hdKp          ~= nil then cfg.hdKp          = clamp(finite(hdKp,          cfg.hdKp),          0, 5) end
+    if hdKslip       ~= nil then cfg.hdKslip       = clamp(finite(hdKslip,       cfg.hdKslip),       0, 5) end
     if hdKi          ~= nil then cfg.hdKi          = clamp(finite(hdKi,          cfg.hdKi),          0, 2) end
     if hdKd          ~= nil then cfg.hdKd          = clamp(finite(hdKd,          cfg.hdKd),          0, 5) end
     if maxRef        ~= nil then nav.maxRef        = clamp(finite(maxRef,        nav.maxRef),        0.1, 0.95) end
-    return string.format('nav law: maxWheelAngle=%.0f deg minLA=%.1f laK=%.2f laA=%.2f hdKp=%.3f hdKi=%.3f hdKd=%.3f maxRef=%.2f',
-        cfg.maxWheelAngle, cfg.minLookahead, cfg.laK, cfg.laA, cfg.hdKp, cfg.hdKi, cfg.hdKd, nav.maxRef)
+    if hdKslipD      ~= nil then cfg.hdKslipD      = clamp(finite(hdKslipD,      cfg.hdKslipD),      0, 5) end
+    return string.format('nav law: maxWheelAngle=%.0f deg minLA=%.1f laK=%.2f laA=%.2f hdKslip=%.3f hdKslipD=%.3f hdKi=%.3f hdKd=%.3f maxRef=%.2f',
+        cfg.maxWheelAngle, cfg.minLookahead, cfg.laK, cfg.laA, cfg.hdKslip, cfg.hdKslipD, cfg.hdKi, cfg.hdKd, nav.maxRef)
+end
+
+-- Derivative-mode console twin for the yaw damper. navDamp(dMode, hdDerivHz, hdMax, hdIntMax)
+-- sets the heading-PID D-knobs live (no respawn). dMode: 'meas' (yaw-rate D, default) or
+-- 'err' (legacy heading-error D) - the same thing the $ap_dmode two-stop slider sets (1=meas, 0=err).
+-- hdDerivHz is the derivative low-pass corner (raise to ~3-5 Hz so the damper passes the weave);
+-- hdMax is the D/PID trim band. These write LIVE cfg (hdIntMax stays on nav), so the $ap_dhz /
+-- $ap_hdmax / $ap_dmode sliders win again once the slider poll is unpaused (menuSync(false) to let
+-- the console value stand). nil args unchanged. A mode switch clears the derivative history of both
+-- modes so the first step after switching is clean.
+function M.navDamp(dMode, hdDerivHz, hdMax, hdIntMax)
+    if dMode ~= nil then
+        if dMode == 'meas' then cfg.dMode = 1
+        elseif dMode == 'err' then cfg.dMode = 0
+        elseif dMode == 0 or dMode == 1 then cfg.dMode = dMode
+        else return 'dMode must be "meas"/"err" (or 1/0)' end
+    end
+    if hdDerivHz ~= nil then cfg.hdDerivHz = clamp(finite(hdDerivHz, cfg.hdDerivHz), 0.1, 20) end
+    if hdMax      ~= nil then cfg.hdMax      = clamp(finite(hdMax,      cfg.hdMax),      0.05, 1.0) end
+    if hdIntMax   ~= nil then nav.hdIntMax   = clamp(finite(hdIntMax,   nav.hdIntMax),   0.05, 1.0) end
+    nav.hdErrPrev, nav.headingPrev = nil, nil
+    return string.format('nav D: dMode=%s hdDerivHz=%.2f hdMax=%.2f hdIntMax=%.2f',
+        (cfg.dMode ~= nil and cfg.dMode < 0.5) and 'err' or 'meas', cfg.hdDerivHz, cfg.hdMax, nav.hdIntMax)
 end
 
 -- Bake toggle + on-demand re-bake. navBake(true|false) turns the offline baker on/off

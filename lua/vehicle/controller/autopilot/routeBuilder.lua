@@ -20,7 +20,10 @@
 --      route : 1-based array of {x,y,z} world points (coarse centreline, in order)
 --      opts  : { matchMax=0.05, minTurnAngleDeg=50, minTurnRadius=5,
 --                rightHandDrive=<bool or nil->read mapmgr.rules> }
---    routeBuilder.stats() -> last bake diagnostics
+--      The true final destination point (route[#route]) is appended to the output.
+--    routeBuilder.exportRoute(route, outpath, opts) -> {path,points,matched,dropped}
+--      Writes the route + node-matching diagnostics CSV (see the function comment).
+--    routeBuilder.stats() -> last bake/match diagnostics
 --
 --  Console (vehicle Lua):
 --    local rb = loadfile('mods/unpacked/autopilot_probe/lua/vehicle/controller/autopilot/routeBuilder.lua')()
@@ -150,7 +153,10 @@ end
 --  match coarse route world points to graph nodes (nearest, grid-accelerated).
 --  Keeps only points whose nearest node is within matchMax (real nodes ~0; the
 --  interpolated start/destination points are a few m off and get dropped, exactly
---  like generate_route.py's `matchDist <= 0.01` filter).
+--  like generate_route.py's `matchDist <= 0.01` filter). Records a per-point
+--  diagnostic (nearest node id, distance, kept) in lastStats.matchDiag so the
+--  matching can be exported/inspected (see M.exportRoute) -- this is how the
+--  "dropping initial points" question is investigated.
 -- ---------------------------------------------------------------------------
 local function matchRoute(route, matchMax)
     local pos = positions()
@@ -166,6 +172,7 @@ local function matchRoute(route, matchMax)
     end
     local maxD2 = matchMax * matchMax
     local coarse = {}
+    local diag = {}
     local dropped = 0
     for i = 1, #route do
         local px, py = route[i].x, route[i].y
@@ -184,7 +191,9 @@ local function matchRoute(route, matchMax)
                 end
             end
         end
-        if best and bestD2 <= maxD2 then
+        local kept = (best ~= nil) and (bestD2 <= maxD2)
+        diag[i] = { nearest = best or '?', dist = best and math.sqrt(bestD2) or -1, kept = kept }
+        if kept then
             coarse[#coarse + 1] = { x = route[i].x, y = route[i].y, z = route[i].z or 0, nodeId = best }
         else
             dropped = dropped + 1
@@ -193,7 +202,8 @@ local function matchRoute(route, matchMax)
     lastStats.matched = #coarse
     lastStats.dropped = dropped
     lastStats.nodes = nNodes
-    lastStats.coarseMatched = coarse   -- debug: {x,y,z,nodeId} in route order
+    lastStats.matchDiag = diag          -- per input point: {nearest, dist, kept}
+    lastStats.coarseMatched = coarse    -- debug: {x,y,z,nodeId} in route order
     return coarse
 end
 
@@ -391,6 +401,26 @@ function M.build(route, opts)
         passes = passes + 1
     end
 
+    -- Append the TRUE final destination point (the last raw route point). matchRoute
+    -- drops it when it is not on a graph node (the destination is usually an
+    -- interpolated point a few m past the last matched node), which would otherwise
+    -- make the baked route stop short of the destination. Appending guarantees the
+    -- route ends AT the destination and that arrival detection targets it. It is NOT
+    -- chamfered or lane-offset: it is the exact goal, not a road vertex. (Mirrors
+    -- generate_route.py appending raw_destination.)
+    local dest = route[#route]
+    if dest and dest.x then
+        local last = detailed[#detailed]
+        local dup = last and ((last.x - dest.x) ^ 2 + (last.y - dest.y) ^ 2
+                              + ((last.z or 0) - (dest.z or 0)) ^ 2 < 0.01)
+        lastStats.appendedDestination = not dup
+        if not dup then
+            detailed[#detailed + 1] = { x = dest.x, y = dest.y, z = dest.z or 0 }
+        end
+    else
+        lastStats.appendedDestination = false
+    end
+
     lastStats.coarse = nc
     lastStats.detailed = #detailed
     lastStats.junctions = junctions
@@ -399,6 +429,45 @@ function M.build(route, opts)
     lastStats.chamferPasses = passes
     lastStats.rightHandDrive = RHD
     return detailed, nil
+end
+
+-- Export the CURRENT route + node-matching diagnostics to a CSV so the matching can
+-- be inspected offline (e.g. why initial points get dropped). One row per RAW route
+-- point: seq,x,y,z,nearestNode,matchDist,kept,linkToPrevKept. `linkToPrevKept` is
+-- LINK when this kept point's node is directly connected to the previous kept node
+-- (path continuity), NOEDGE when it is not (a graph gap / authoring bug), FIRST for
+-- the first kept point. Mirrors generate_route.py export_route_csv.
+function M.exportRoute(route, outpath, opts)
+    opts = opts or {}
+    local matchMax = opts.matchMax or 0.05
+    if not (mapmgr and mapmgr.mapData and mapmgr.mapData.graph) then
+        return nil, 'mapmgr.mapData not loaded'
+    end
+    if type(route) ~= 'table' or #route < 1 then return nil, 'no route' end
+    matchRoute(route, matchMax)   -- fills lastStats.matchDiag
+    local diag = lastStats.matchDiag
+    local g = graph()
+    local f = io.open(outpath, 'w')
+    if not f then return nil, 'cannot write ' .. outpath end
+    f:write('seq,x,y,z,nearestNode,matchDist,kept,linkToPrevKept\n')
+    local prevKept = nil
+    for i = 1, #route do
+        local d = diag[i]
+        local link = ''
+        if d.kept then
+            if prevKept then
+                link = (g[prevKept] and g[prevKept][d.nearest]) and 'LINK' or 'NOEDGE'
+            else
+                link = 'FIRST'
+            end
+            prevKept = d.nearest
+        end
+        f:write(string.format('%d,%.3f,%.3f,%.3f,%s,%.3f,%s,%s\n',
+            i, route[i].x, route[i].y, route[i].z or 0,
+            tostring(d.nearest), d.dist, d.kept and '1' or '0', link))
+    end
+    f:close()
+    return { path = outpath, points = #route, matched = lastStats.matched, dropped = lastStats.dropped }
 end
 
 function M.stats() return lastStats end

@@ -23,16 +23,13 @@ def read_csv(file_path: str) -> list[dict]:
 
 import os
 os.chdir(r"C:\Users\davor\AppData\Local\BeamNG\BeamNG.drive\current\mods\unpacked\autopilot_probe\ref")
-# Read coarse route from file, assuming already sorted by seq
-coarse_route = read_csv(r"route.csv")
-# Delete non-exact nodes for now
-coarse_route = [p for p in coarse_route if p["matchDist"] <= 0.01]
-
-# Read map nodes and edges from file
+# Read the raw route (ALL points, including the interpolated start/destination) and
+# the graph. Nodes/edges are read BEFORE matching (matching needs the node table).
+raw_route = read_csv(r"route.csv")
 map_nodes = read_csv(r"graph_nodes.csv")
 map_edges = read_csv(r"graph_edges.csv")
 
-# Remove duplicate entries by eId
+# Remove duplicate entries by eId (each physical edge is stored twice)
 seen_eids = set()
 deduped_edges = []
 for edge in map_edges:
@@ -41,6 +38,35 @@ for edge in map_edges:
         seen_eids.add(eid)
         deduped_edges.append(edge)
 map_edges = deduped_edges
+
+# --- node matching (mirrors routeBuilder.lua matchRoute) ---------------------
+# Keep a route point only if its nearest graph node is within MATCH_MAX. The
+# interpolated start/destination points are a few m off and are dropped here; the
+# destination is re-appended after baking. Per-point diagnostics feed export_route_csv.
+MATCH_MAX = 0.05
+coarse_route = []   # matched points: {x,y,z,nodeId}, in route order
+match_diag = []     # (nearestNodeId, dist, kept) per raw point
+for p in raw_route:
+    best, best_d2 = None, float("inf")
+    for n in map_nodes:
+        dx, dy = n["x"] - p["x"], n["y"] - p["y"]
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2, best = d2, n
+    dist = math.sqrt(best_d2) if best is not None else -1.0
+    kept = best is not None and dist <= MATCH_MAX
+    match_diag.append((best["id"] if best is not None else "?", dist, kept))
+    if kept:
+        coarse_route.append({"x": p["x"], "y": p["y"], "z": p["z"], "nodeId": best["id"]})
+
+# The true final destination (last raw route point), re-appended after baking.
+raw_destination = raw_route[-1]
+
+# Adjacency (both directions) for the export's linkToPrevKept continuity column.
+_adj = set()
+for e in map_edges:
+    _adj.add((e["inNode"], e["outNode"]))
+    _adj.add((e["outNode"], e["inNode"]))
 
 
 # Find connected edges of a given node
@@ -341,6 +367,19 @@ while c > 0:
     if count >= 10:
         break
 
+# Append the true final destination (raw last route point), mirroring routeBuilder.lua.
+# It was dropped by matching (interpolated, off-graph); appending guarantees the route
+# ends AT the destination. Not chamfered/offset: it is the exact goal, not a road vertex.
+if detailed_route:
+    _last = detailed_route[-1]
+    _dd = ((_last[0] - float(raw_destination["x"])) ** 2
+           + (_last[1] - float(raw_destination["y"])) ** 2
+           + (_last[2] - float(raw_destination["z"])) ** 2)
+    if _dd >= 0.01:
+        detailed_route.append(np.array([float(raw_destination["x"]),
+                                        float(raw_destination["y"]),
+                                        float(raw_destination["z"])]))
+
 
 # Save detailed route to file
 with open('detailed_route.csv', 'w', newline='') as f:
@@ -348,3 +387,23 @@ with open('detailed_route.csv', 'w', newline='') as f:
     writer.writerow(['x', 'y', 'z'])
     for node in detailed_route:
         writer.writerow([round(node[0],3), round(node[1],3), round(node[2],3)])
+
+
+# Export the route + node-matching diagnostics (mirrors routeBuilder.lua exportRoute).
+# One row per RAW route point: seq,x,y,z,nearestNode,matchDist,kept,linkToPrevKept.
+# linkToPrevKept: LINK = this kept node is directly connected to the previous kept node
+# (path continuity); NOEDGE = not connected (graph gap / authoring bug); FIRST = first.
+def export_route_csv(outpath="current_route.csv"):
+    with open(outpath, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["seq", "x", "y", "z", "nearestNode", "matchDist", "kept", "linkToPrevKept"])
+        prev_kept = None
+        for i, p in enumerate(raw_route, start=1):
+            nid, dist, kept = match_diag[i - 1]
+            link = ""
+            if kept:
+                link = "FIRST" if prev_kept is None else ("LINK" if (prev_kept, nid) in _adj else "NOEDGE")
+                prev_kept = nid
+            w.writerow([i, round(p["x"], 3), round(p["y"], 3), round(p.get("z", 0), 3),
+                        nid, round(dist, 3), 1 if kept else 0, link])
+export_route_csv()

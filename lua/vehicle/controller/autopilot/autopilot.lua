@@ -2515,6 +2515,21 @@ function M.navBake(on)
         (not ok and nav.bakeErr) and (' ['..nav.bakeErr..']') or '')
 end
 
+-- Export the CURRENT route (nav.coarseRoute) + node-matching diagnostics to a CSV so
+-- the matching can be inspected offline (why initial points get dropped, path gaps).
+-- autopilotCtl.exportRoute()            -> ref/current_route.csv
+-- autopilotCtl.exportRoute('<path>')    -> custom path (relative to game root)
+function M.exportRoute(name)
+    name = name or 'mods/unpacked/autopilot_probe/ref/current_route.csv'
+    if not nav.coarseRoute then return 'no coarse route to export' end
+    local rb = loadRouteBuilder()
+    if not rb then return 'routeBuilder not loaded' end
+    local res, err = rb.exportRoute(nav.coarseRoute, name, { matchMax = nav.bakeMatchMax })
+    if not res then return 'export failed: ' .. tostring(err) end
+    return string.format('exported %s: %d pts, %d matched, %d dropped',
+        res.path, res.points, res.matched, res.dropped)
+end
+
 -- Debug trace recorder control. navTrace(true) starts sampling the lane-decision state
 -- (progress, speed, laneOffset, turnSign, crossTrack, lookahead) every 0.4 s; navTrace()
 -- returns a compact trace; navTrace(false) stops. Returns a summary string.

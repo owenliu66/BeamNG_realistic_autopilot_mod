@@ -46,12 +46,20 @@ local function countCh(s, ch)
     return n
 end
 
--- reverse a lanes string WITHOUT swapping +/- (mirrors python lanes[::-1]).
--- Re-indexing the string to our travel direction already puts the legal ('+')
--- lanes on the correct physical side; see export_README.md "Lane-offset recipe".
-local function reverseStr(s)
+-- Flip a lanes string to OUR travel direction: REVERSE the order AND swap +/-.
+-- lanes is stored in the edge's canonical inNode->outNode frame (index 0 = leftmost,
+-- '+' = legal inNode->outNode). When we traverse outNode->inNode, reversing the order
+-- re-indexes so index 0 = leftmost of OUR travel, but the '+'/'-' markers are FIXED
+-- physical lane properties (which way that lane flows) -- so we must ALSO swap them so
+-- '+' again means "legal for OUR travel". Reversing WITHOUT swapping (a plain [::-1])
+-- leaves '+' pointing at the ONCOMING lanes on against-canonical edges -> the lane
+-- offset lands on the wrong side of the road (the DR668 / South Belasco wrong-side bug).
+local function flipLanes(s)
     local o = {}
-    for i = #s, 1, -1 do o[#o + 1] = s:sub(i, i) end
+    for i = #s, 1, -1 do
+        local c = s:sub(i, i)
+        o[#o + 1] = (c == '+') and '-' or (c == '-' and '+' or c)
+    end
     return table.concat(o)
 end
 
@@ -341,11 +349,13 @@ function M.build(route, opts)
             if not rw then rw = 4.0 end
             local lane_width = (rw * 2) / lane_count
 
-            -- orient the lanes string to OUR travel (prev -> current); reverse when
-            -- we traverse outNode -> inNode. '+' then marks the lanes legal for us.
+            -- orient the lanes string to OUR travel (prev -> current); flip (reverse +
+            -- swap) when we traverse outNode -> inNode so '+' marks the lanes legal for
+            -- US. Then the '+' string positions are our lanes and their index gives the
+            -- true lane-center position across the road.
             local oriented = (in_edge.inNode == c[i - 1].nodeId)
                 and (in_edge.lanes or '')
-                or  reverseStr(in_edge.lanes or '')
+                or  flipLanes(in_edge.lanes or '')
 
             -- 0-based string positions of the legal ('+') lanes
             local legal = {}

@@ -280,13 +280,18 @@ while idx_done < working_route_len:
         lane_width = (road_width * 2) / lane_count
         # Orient the lanes string to OUR travel direction (prev -> current).
         # lanes is stored in the edge's canonical inNode->outNode frame; index 0 is the
-        # leftmost lane and the index grows toward the geometric-RIGHT of travel. Flip when
-        # we traverse outNode->inNode. Then the legal ('+') lanes are a contiguous block and
-        # their STRING INDEX (not a count) gives the true lane-center position across the road.
+        # leftmost lane and the index grows toward the geometric-RIGHT of travel. When we
+        # traverse outNode->inNode we must FLIP (reverse the order AND swap +/-): reversing
+        # re-indexes so index 0 is leftmost of OUR travel, and swapping makes '+' again mean
+        # "legal for OUR travel". A plain [::-1] (reverse without swap) leaves '+' pointing
+        # at the ONCOMING lanes on against-canonical edges -> the offset lands on the wrong
+        # side of the road. Then the legal ('+') lanes are a contiguous block and their
+        # STRING INDEX (not a count) gives the true lane-center position across the road.
         if in_edge["inNode"] == coarse_route[i-1]["nodeId"]:
             oriented = in_edge["lanes"]
         else:
-            oriented = in_edge["lanes"][::-1]
+            oriented = ''.join(('+' if ch == '-' else '-' if ch == '+' else ch)
+                               for ch in in_edge["lanes"][::-1])
         legal_idx = [k for k, ch in enumerate(oriented) if ch == '+']
         if not legal_idx:                 # degenerate (no '+'): fall back to all lanes
             legal_idx = list(range(lane_count))
